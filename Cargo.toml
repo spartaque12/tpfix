@@ -1,0 +1,27 @@
+[package]
+name = "tpfix"
+version = "0.1.0"
+edition = "2021"
+description = "Moves the cursor for touchpad contacts the firmware wrongly flags as palms (HID confidence=0)"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_Devices_HumanInterfaceDevice",
+]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
