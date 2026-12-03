@@ -1,6 +1,6 @@
 //! Precision-touchpad HID report parsing via per-usage HidP_* calls (no caps structs).
 
-use crate::engine::{Contact, Frame};
+use crate::engine::{Contact, Frame, MAX_CONTACTS};
 use std::ptr::null_mut;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidP_GetUsageValue, HidP_GetUsages, HidP_Input, HIDP_STATUS_SUCCESS,
@@ -128,7 +128,7 @@ impl Device {
     pub fn parse(&self, rep: &mut [u8]) -> Frame {
         let count = self.value(PAGE_DIGITIZER, 0, U_CONTACT_COUNT, rep).unwrap_or(0);
         let scan_time = if self.has_scan { self.value(PAGE_DIGITIZER, 0, U_SCAN_TIME, rep) } else { None };
-        let mut lone = None;
+        let mut tips = [Contact::default(); MAX_CONTACTS];
         let mut n_tips = 0u8;
         for link in 1..=self.max_link {
             let Some(x) = self.value(PAGE_GENERIC, link, U_X, rep) else { continue };
@@ -136,10 +136,9 @@ impl Device {
             if !tip {
                 continue;
             }
-            n_tips += 1;
-            if lone.is_none() {
+            if (n_tips as usize) < MAX_CONTACTS {
                 let y = self.value(PAGE_GENERIC, link, U_Y, rep).unwrap_or(0);
-                lone = Some(Contact {
+                tips[n_tips as usize] = Contact {
                     id: if self.has_id { self.value(PAGE_DIGITIZER, link, U_CONTACT_ID, rep) } else { None },
                     tip,
                     conf,
@@ -147,9 +146,11 @@ impl Device {
                     y: y as i32,
                     w: if self.has_size { self.value(PAGE_DIGITIZER, link, U_WIDTH, rep) } else { None },
                     h: if self.has_size { self.value(PAGE_DIGITIZER, link, U_HEIGHT, rep) } else { None },
-                });
+                };
             }
+            n_tips = n_tips.saturating_add(1);
         }
-        Frame { count, scan_time, lone, n_tips }
+        let lone = (n_tips > 0).then(|| tips[0]);
+        Frame { count, scan_time, lone, n_tips, tips }
     }
 }

@@ -35,6 +35,26 @@ Guards against real palms:
 - a slow flagged touch must travel 12 pad units before tpfix moves the cursor
 - flagged touches within 400 ms of a key-down (modifiers excluded) are ignored
 
+### Two-finger scroll
+
+The same firmware bug breaks two-finger scrolling. In a capture of 122 scroll strokes, only 23 kept
+both fingers confident. In 99, the firmware flagged one finger, and in 18 it flagged both at some
+point. With one finger flagged, Windows sees a one-finger slide and moves the cursor instead of
+scrolling. With both flagged, it sees nothing.
+
+tpfix watches every two-finger touch. When the touch looks like a scroll (both fingers move the
+same way, about 15 pad units, with stable spacing) and a finger is flagged, tpfix takes over until
+lift:
+
+- It sends high-resolution `SendInput` wheel events (vertical, or horizontal if the stroke is mostly
+  sideways), following Windows' scroll-direction setting.
+- It locks the cursor in place with `ClipCursor` so the remaining confident finger can't move it.
+  The clip is released at lift, after 150 ms with no reports, on exit, and on panic.
+
+Clean scrolls, pinch/zoom, three-finger gestures and two-finger taps stay with Windows. Replaying
+the capture, tpfix took over all 99 flagged strokes and left the 22 clean ones alone. Live, it took
+over 109 of 123 strokes. There is no inertia yet.
+
 By default tpfix only acts on `VID 0488 / PID 104B`; pass `--any-device` to try it on another pad.
 
 Measured with tpfix running: the cursor followed **98%** of flagged moves (from 0%), normal touches
@@ -52,6 +72,11 @@ tpfix.exe --gain 1.1            scale cursor speed during takeovers
 tpfix.exe --px-scale 1.25       logical->physical pixel factor of the gain table (125% scaling)
 tpfix.exe --typing-ms 400       typing guard window
 tpfix.exe --run-for SECONDS     exit after N seconds (for testing)
+tpfix.exe --no-scroll           disable the two-finger scroll takeover
+tpfix.exe --scroll-gain 1.0     wheel delta per pad unit (120 = one notch)
+tpfix.exe --scroll-dir auto     auto (Windows setting) | natural | reverse
+tpfix.exe --scroll-hold clip    clip | pin (move back each report) | off
+tpfix.exe --no-hscroll          vertical scroll only
 ```
 
 To start it at sign-in, add a value to
@@ -69,12 +94,14 @@ cargo build --release
 cargo test --release
 ```
 
-The tests include a replay of two real captures (`tests/data/*.csv`) through the state machine.
+The tests replay three real captures (`tests/data/*.csv`) through the state machines: two of
+one-finger slides and one of two-finger scrolls.
 
 ## Layout
 
 - `src/engine.rs`: pure state machine and gain curve (no Win32; unit and replay tests)
+- `src/scroll.rs`: pure two-finger scroll recogniser and wheel synthesis (no Win32; tests)
 - `src/hid.rs`: device lookup and HID report parsing
-- `src/inject.rs`: absolute `SendInput` over the virtual desktop
+- `src/inject.rs`: absolute `SendInput` over the virtual desktop, wheel events, cursor clip
 - `src/main.rs`: message-only window, raw input, logging, CLI
 - `src/log.rs`: optional file log and panic hook

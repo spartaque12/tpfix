@@ -12,6 +12,9 @@ pub const MAX_STEP: f64 = 150.0; // pad units between reports above which a step
 pub const NOMINAL_DT: f64 = 7.1; // ms between reports when scan time is unusable
 pub const STALE_MS: f64 = 150.0; // report gap that ends a touch
 const RING: usize = 8;
+pub const MAX_CONTACTS: usize = 5;
+
+use crate::scroll::{ScrollConfig, ScrollOut, ScrollTracker};
 
 /// Windows' measured touchpad gain on this machine: (speed in pad units/ms, logical px per pad unit at 125%).
 const GAIN_TABLE: [(f64, f64); 10] = [
@@ -60,6 +63,8 @@ pub struct Frame {
     /// First contact with tip=1 (lowest link), if any.
     pub lone: Option<Contact>,
     pub n_tips: u8,
+    /// All contacts with tip=1, in link order (first `n_tips` are valid).
+    pub tips: [Contact; MAX_CONTACTS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +90,12 @@ pub struct Config {
     pub user_gain: f64,
     /// Converts the table's logical px to the pixels we inject in (physical, 1.25 at 125%).
     pub px_scale: f64,
+    pub scroll: ScrollConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.25 }
+        Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.25, scroll: ScrollConfig::default() }
     }
 }
 
@@ -124,6 +130,8 @@ pub struct Output {
     pub finished: Option<TouchStats>,
     /// True on the report where the daemon took over a touch.
     pub took_over: bool,
+    /// Two-finger scroll takeover output.
+    pub scroll: ScrollOut,
 }
 
 pub struct Engine {
@@ -140,6 +148,7 @@ pub struct Engine {
     prev_scan: Option<u32>,
     last_report_ms: Option<f64>,
     stats: TouchStats,
+    pub scroll: ScrollTracker,
 }
 
 impl Engine {
@@ -158,6 +167,7 @@ impl Engine {
             prev_scan: None,
             last_report_ms: None,
             stats: TouchStats::default(),
+            scroll: ScrollTracker::new(cfg.scroll),
         }
     }
 
@@ -229,6 +239,19 @@ impl Engine {
         }
         self.last_report_ms = Some(now);
 
+        // Two-finger scroll runs on its own lifecycle; while it owns the touch, the single-finger
+        // logic must not move the cursor (e.g. on the one-finger tail as the fingers lift).
+        out.scroll = self.scroll.on_frame(f, now, last_key);
+        if self.scroll.blocks_single() && f.n_tips == 1 {
+            self.prev = None;
+            if self.phase == Phase::Owned {
+                self.phase = Phase::Suspended;
+            }
+            if matches!(self.phase, Phase::Tracking | Phase::Armed | Phase::Suspended) {
+                return out;
+            }
+        }
+
         // No finger down: the touch is over.
         let c = match f.lone {
             Some(c) if c.tip && f.n_tips > 0 => c,
@@ -281,6 +304,9 @@ impl Engine {
             if self.phase == Phase::Suspended {
                 self.phase = if c.conf { Phase::Tracking } else { Phase::Owned };
                 self.rem = (0.0, 0.0);
+            } else if self.phase == Phase::Armed {
+                // Measure arm distance from here, not from before the multi-finger interlude.
+                self.arm_origin = (c.x, c.y);
             } else if self.phase == Phase::Tracking && c.conf {
                 self.conf1_reports += 1;
             }
@@ -387,10 +413,11 @@ mod tests {
             scan_time: None,
             lone: Some(Contact { id: Some(0), tip: true, conf, x, y, w: None, h: None }),
             n_tips: 1,
+            tips: [Contact { id: Some(0), tip: true, conf, x, y, w: None, h: None }; MAX_CONTACTS],
         }
     }
     fn lift() -> Frame {
-        Frame { count: 0, scan_time: None, lone: None, n_tips: 0 }
+        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS] }
     }
 
     #[test]
@@ -405,7 +432,7 @@ mod tests {
 
     #[test]
     fn remainder_accumulates() {
-        let mut e = Engine::new(Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.0 });
+        let mut e = Engine::new(Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.0, ..Default::default() });
         let mut t = 0.0;
         // 5 confident, then flagged, moving fast enough to take over immediately.
         for i in 0..5 {
@@ -465,7 +492,10 @@ mod tests {
     fn replay(name: &str) -> (u32, u32, u32, f64, f64) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let text = std::fs::read_to_string(&path).expect("test csv");
-        let mut e = Engine::new(Config::default());
+        // These one-finger captures only log the first contact, so the scroll tracker can't see them.
+        let mut cfg = Config::default();
+        cfg.scroll.enabled = false;
+        let mut e = Engine::new(cfg);
         let (mut flagged, mut owned, mut vouched_flagged) = (0, 0, 0);
         let (mut px, mut travel) = (0.0, 0.0);
         let mut seen_conf0_in_touch = false;
@@ -491,14 +521,10 @@ mod tests {
             let contacts: u32 = f[1].parse().unwrap_or(0);
             let frame = if f[2] == "1" {
                 let conf = f[3] == "1";
-                Frame {
-                    count: contacts,
-                    scan_time: None,
-                    lone: Some(Contact { id: None, tip: true, conf, x: f[4].parse().unwrap(), y: f[5].parse().unwrap(), w: None, h: None }),
-                    n_tips: contacts.max(1) as u8,
-                }
+                let c = Contact { id: None, tip: true, conf, x: f[4].parse().unwrap(), y: f[5].parse().unwrap(), w: None, h: None };
+                Frame { count: contacts, scan_time: None, lone: Some(c), n_tips: contacts.max(1) as u8, tips: [c; MAX_CONTACTS] }
             } else {
-                Frame { count: contacts, scan_time: None, lone: None, n_tips: 0 }
+                Frame { count: contacts, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS] }
             };
             let conf = frame.lone.map(|c| c.conf);
             let o = e.on_frame(&frame, t, None);

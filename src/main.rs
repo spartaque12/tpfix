@@ -4,11 +4,13 @@
 //! the cursor itself, using Windows' own measured gain curve. Everything else is left alone.
 
 mod engine;
+mod scroll;
 mod hid;
 mod inject;
 mod log;
 
 use engine::{Config, Engine, Phase, TouchStats};
+use scroll::{ScrollConfig, ScrollStats};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
@@ -17,6 +19,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
@@ -30,7 +33,7 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, HWND_MESSAGE, MSG, WM_CLOSE,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, HWND_MESSAGE, MSG, WM_CLOSE,
     WM_DESTROY, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_TIMER, WNDCLASSW,
 };
 
@@ -38,6 +41,7 @@ const CLASS: &str = "tpfix_msg";
 const MUTEX: &str = "Local\\tpfix_single_instance";
 const GIDC_REMOVAL: usize = 2;
 const RI_KEY_BREAK: u16 = 1;
+const TIMER_WATCHDOG: usize = 2;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -54,6 +58,13 @@ struct Args {
     any_device: bool,
     quit: bool,
     run_for_s: Option<u32>,
+    scroll: bool,
+    scroll_gain: f64,
+    /// None = follow Windows' setting; Some(+1/-1) = natural/reverse.
+    scroll_dir: Option<f64>,
+    /// "clip" (default), "pin" (move back each report) or "off".
+    scroll_hold: &'static str,
+    hscroll: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -67,6 +78,11 @@ fn parse_args() -> Result<Args, String> {
         any_device: false,
         quit: false,
         run_for_s: None,
+        scroll: true,
+        scroll_gain: scroll::DEFAULT_SCROLL_GAIN,
+        scroll_dir: None,
+        scroll_hold: "clip",
+        hscroll: true,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -81,6 +97,25 @@ fn parse_args() -> Result<Args, String> {
             "--any-device" => a.any_device = true,
             "--quit" => a.quit = true,
             "--run-for" => a.run_for_s = Some(val("--run-for")?.parse().map_err(|_| "bad --run-for")?),
+            "--no-scroll" => a.scroll = false,
+            "--scroll-gain" => a.scroll_gain = val("--scroll-gain")?.parse().map_err(|_| "bad --scroll-gain")?,
+            "--scroll-dir" => {
+                a.scroll_dir = match val("--scroll-dir")?.as_str() {
+                    "auto" => None,
+                    "natural" => Some(1.0),
+                    "reverse" => Some(-1.0),
+                    _ => return Err("--scroll-dir must be auto, natural or reverse".into()),
+                }
+            }
+            "--scroll-hold" => {
+                a.scroll_hold = match val("--scroll-hold")?.as_str() {
+                    "clip" => "clip",
+                    "pin" => "pin",
+                    "off" => "off",
+                    _ => return Err("--scroll-hold must be clip, pin or off".into()),
+                }
+            }
+            "--no-hscroll" => a.hscroll = false,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -99,8 +134,39 @@ struct TouchIo {
     shadow_actual: f64,
 }
 
+/// Windows' precision-touchpad settings: (scroll sign, two-finger pan enabled).
+fn read_ptp() -> (f64, bool) {
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad");
+    let get = |name: &str| -> Option<u32> {
+        let name = wide(name);
+        let mut v = 0u32;
+        let mut size = 4u32;
+        let st = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut size)
+        };
+        (st == 0).then_some(v)
+    };
+    // ScrollDirection 0 (default) = "down motion scrolls up"; anything else = "down motion scrolls down".
+    let sign = if get("ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 };
+    (sign, get("PanEnabled").unwrap_or(1) != 0)
+}
+
+/// Per two-finger-session bookkeeping that needs Win32.
+#[derive(Default)]
+struct ScrollIo {
+    anchor: Option<(i32, i32)>,
+    stray_px: f64,
+    pins: u32,
+    send_fail: u32,
+    max_us: u128,
+}
+
 #[derive(Default)]
 struct Totals {
+    scroll_sessions: u32,
+    scroll_owned: u32,
+    scroll_mid: u32,
+    wheel_total: i64,
     touches: u32,
     flagged: u32,
     owned: u32,
@@ -124,6 +190,10 @@ struct App {
     prev_cursor: Option<(i32, i32)>,
     totals: Totals,
     seen_types: Vec<u32>,
+    sio: ScrollIo,
+    hold: Option<inject::Hold>,
+    hwnd: HWND,
+    last_report_ms: f64,
 }
 
 thread_local! {
@@ -224,7 +294,10 @@ impl App {
     fn on_frame(&mut self, f: &engine::Frame, now: f64, received: Instant) {
         let cur = inject::cursor();
         let phase_before = self.engine.phase;
-        let out = self.engine.on_frame(f, now, self.last_key_ms);
+        self.last_report_ms = now;
+        let mut out = self.engine.on_frame(f, now, self.last_key_ms);
+        let so = std::mem::take(&mut out.scroll);
+        self.on_scroll(&so, cur, received);
 
         if let Some(s) = out.finished {
             self.finish_touch(s);
@@ -250,8 +323,24 @@ impl App {
                 self.log.line(
                     "RPT",
                     format!(
-                        "n={} tip={} conf={} x={} y={} phase={:?}->{:?} mv={:?}",
-                        f.count, c.tip as u8, c.conf as u8, c.x, c.y, phase_before, self.engine.phase, out.mv
+                        "n={} tips={} tip={} conf={} x={} y={} phase={:?}->{:?} mv={:?} second={} sphase={:?} wheel={:?} hold={}",
+                        f.count,
+                        f.n_tips,
+                        c.tip as u8,
+                        c.conf as u8,
+                        c.x,
+                        c.y,
+                        phase_before,
+                        self.engine.phase,
+                        out.mv,
+                        if f.n_tips >= 2 {
+                            format!("{}/{}/{}", f.tips[1].conf as u8, f.tips[1].x, f.tips[1].y)
+                        } else {
+                            "-".into()
+                        },
+                        self.engine.scroll.phase,
+                        so.wheel,
+                        so.hold_cursor as u8
                     ),
                 );
             }
@@ -284,6 +373,135 @@ impl App {
         if self.args.dry_run && self.log.verbose {
             self.log.line("DRY", format!("would move ({dx}, {dy}) to {:?}", moved.target));
         }
+    }
+
+    fn on_scroll(&mut self, so: &scroll::ScrollOut, cur: Option<(i32, i32)>, received: Instant) {
+        if so.started {
+            self.sio = ScrollIo { anchor: cur, ..Default::default() };
+            let (sign, pan) = read_ptp();
+            let c = &mut self.engine.scroll.cfg;
+            c.sign = self.args.scroll_dir.unwrap_or(sign);
+            c.enabled = self.args.scroll && pan;
+        }
+        if let Some(mid) = so.took_over {
+            self.screen = inject::screen();
+            self.log.line(
+                "SCROLL",
+                format!("took over handoff={} sign={}", if mid { "mid" } else { "arm" }, self.engine.scroll.cfg.sign),
+            );
+        }
+        if so.released {
+            self.log.line("SCROLL", "released: third finger");
+        }
+        // Windows is turning the one confident finger into cursor motion: keep the cursor still.
+        if so.hold_cursor {
+            if let (Some(a), Some(c)) = (self.sio.anchor, cur) {
+                if a != c {
+                    self.sio.stray_px += ((((a.0 - c.0).pow(2) + (a.1 - c.1).pow(2)) as f64).sqrt()).min(500.0);
+                    self.sio.pins += 1;
+                }
+                match self.args.scroll_hold {
+                    "clip" => match &self.hold {
+                        Some(h) => {
+                            if !self.args.dry_run {
+                                h.reassert();
+                            }
+                        }
+                        None => {
+                            // Clipping to the anchor also undoes any stray motion before the takeover.
+                            self.hold = Some(inject::Hold::new(a, self.args.dry_run));
+                            unsafe { SetTimer(self.hwnd, TIMER_WATCHDOG, 100, None) };
+                        }
+                    },
+                    "pin" if a != c => {
+                        inject::move_by(&self.screen, a, 0, 0, self.args.dry_run);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.release_hold();
+        }
+        if let Some((v, h)) = so.wheel {
+            if !inject::wheel(v, h, self.args.dry_run) {
+                self.sio.send_fail += 1;
+            }
+            self.sio.max_us = self.sio.max_us.max(received.elapsed().as_micros());
+            if self.args.dry_run && self.log.verbose {
+                self.log.line("DRY", format!("would wheel v={v} h={h}"));
+            }
+        }
+        if let Some(st) = &so.finished {
+            self.release_hold();
+            self.finish_scroll(st);
+        }
+    }
+
+    fn release_hold(&mut self) {
+        if let Some(h) = self.hold.take() {
+            if !self.args.dry_run {
+                h.release();
+            }
+            unsafe { KillTimer(self.hwnd, TIMER_WATCHDOG) };
+        }
+    }
+
+    /// No touchpad report for a while with the cursor clipped: the lift was lost. Let go.
+    fn watchdog(&mut self) {
+        let now = self.now();
+        if self.hold.is_some() && now - self.last_report_ms > engine::STALE_MS {
+            self.release_hold();
+            if let Some(s) = self.engine.scroll.finish(now) {
+                self.finish_scroll(&s);
+            }
+            self.log.line("SCROLL", "watchdog released cursor hold");
+        }
+    }
+
+    fn finish_scroll(&mut self, s: &ScrollStats) {
+        let io = std::mem::take(&mut self.sio);
+        let t = &mut self.totals;
+        t.scroll_sessions += 1;
+        if s.ever_owned {
+            t.scroll_owned += 1;
+            if s.handoff_mid {
+                t.scroll_mid += 1;
+            }
+        }
+        t.wheel_total += s.wheel_v.abs() + s.wheel_h.abs();
+        t.send_fail += io.send_fail;
+        if !self.log.enabled() {
+            return;
+        }
+        self.log.line(
+            "SCROLL2F",
+            format!(
+                "dur={:.0}ms reports={} flagged={} both_flagged={} armed={} arm_ms={:.0} axis={:?} handoff={} owned={} \
+                 travel_before={:.0} owned_travel={:.0} wheel_v={} wheel_h={} events={} typing_muted={} stray_px={:.0} \
+                 pins={} send_fail={} max_us={} final={:?}",
+                s.duration_ms,
+                s.reports,
+                s.flagged_reports,
+                s.both_flagged_reports,
+                s.armed,
+                s.arm_latency_ms,
+                s.axis,
+                if !s.ever_owned { "-" } else if s.handoff_mid { "mid" } else { "arm" },
+                s.ever_owned,
+                s.travel_before,
+                s.owned_travel,
+                s.wheel_v,
+                s.wheel_h,
+                s.wheel_events,
+                s.typing_muted,
+                io.stray_px,
+                io.pins,
+                io.send_fail,
+                io.max_us,
+                s.final_phase
+            ),
+        );
+        self.log.flush();
     }
 
     fn finish_touch(&mut self, s: TouchStats) {
@@ -352,8 +570,19 @@ impl App {
         let shadow = if t.shadow_actual > 0.0 { t.shadow_pred / t.shadow_actual } else { f64::NAN };
         let msg = format!(
             "touches={} flagged={} owned={} rejected_typing={} rejected_not_vouched={} px_injected={:.0} \
-             send_fail={} shadow_ratio={:.3}",
-            t.touches, t.flagged, t.owned, t.rejected_typing, t.rejected_not_vouched, t.px_injected, t.send_fail, shadow
+             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={}",
+            t.touches,
+            t.flagged,
+            t.owned,
+            t.rejected_typing,
+            t.rejected_not_vouched,
+            t.px_injected,
+            t.send_fail,
+            shadow,
+            t.scroll_sessions,
+            t.scroll_owned,
+            t.scroll_mid,
+            t.wheel_total
         );
         self.log.line("SUMMARY", msg);
         self.log.flush();
@@ -378,13 +607,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if let Some(s) = app.engine.finish(now) {
                             app.finish_touch(s);
                         }
+                        app.release_hold();
+                        if let Some(s) = app.engine.scroll.finish(now) {
+                            app.finish_scroll(&s);
+                        }
                         app.log.line("DEV", format!("removed handle={lp:#x}"));
                     }
                 });
             }
         }
-        WM_TIMER => {
-            DestroyWindow(hwnd);
+        WM_TIMER if wp == TIMER_WATCHDOG => {
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.watchdog();
+                }
+            });
+            return 0;
+        }
+        WM_TIMER if wp == 1 => {
+            DestroyWindow(hwnd); // --run-for elapsed
             return 0;
         }
         WM_CLOSE => {
@@ -418,10 +659,16 @@ fn unregister_raw() {
 
 fn main() {
     log::install_panic_hook();
+    // Never leave the cursor clipped, whatever happens.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        inject::unclip();
+        prev_hook(info);
+    }));
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--run-for SECONDS] [--quit]");
+            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--run-for SECONDS] [--quit]");
             std::process::exit(2);
         }
     };
@@ -453,13 +700,19 @@ fn main() {
     lg.line(
         "START",
         format!(
-            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={}",
+            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} ptp={:?}",
             env!("CARGO_PKG_VERSION"),
             args.dry_run,
             args.gain,
             args.px_scale,
             args.typing_ms,
-            args.any_device
+            args.any_device,
+            args.scroll,
+            args.scroll_gain,
+            args.scroll_dir,
+            args.scroll_hold,
+            args.hscroll,
+            read_ptp()
         ),
     );
 
@@ -486,7 +739,15 @@ fn main() {
         unsafe { SetTimer(hwnd, 1, s.saturating_mul(1000), None) };
     }
 
-    let cfg = Config { typing_ms: args.typing_ms, user_gain: args.gain, px_scale: args.px_scale };
+    let (ptp_sign, pan) = read_ptp();
+    let scroll_cfg = ScrollConfig {
+        enabled: args.scroll && pan,
+        gain: args.scroll_gain,
+        sign: args.scroll_dir.unwrap_or(ptp_sign),
+        hscroll: args.hscroll,
+        typing_ms: args.typing_ms,
+    };
+    let cfg = Config { typing_ms: args.typing_ms, user_gain: args.gain, px_scale: args.px_scale, scroll: scroll_cfg };
     lg.line("START", format!("screen={:?}", inject::screen()));
     lg.flush();
     APP.with(|a| {
@@ -502,6 +763,10 @@ fn main() {
             prev_cursor: None,
             totals: Totals::default(),
             seen_types: Vec::new(),
+            sio: ScrollIo::default(),
+            hold: None,
+            hwnd,
+            last_report_ms: 0.0,
         });
     });
 
@@ -518,6 +783,10 @@ fn main() {
             let now = app.now();
             if let Some(s) = app.engine.finish(now) {
                 app.finish_touch(s);
+            }
+            app.release_hold();
+            if let Some(s) = app.engine.scroll.finish(now) {
+                app.finish_scroll(&s);
             }
             app.summary();
         }
