@@ -3,6 +3,8 @@ name = "tpfix"
 version = "0.1.0"
 edition = "2021"
 description = "Moves the cursor for touchpad contacts the firmware wrongly flags as palms (HID confidence=0)"
+license = "MIT"
+repository = "https://github.com/spartaque12/tpfix"
 
 [dependencies.windows-sys]
 version = "0.59"
