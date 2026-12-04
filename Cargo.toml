@@ -1,6 +1,6 @@
 [package]
 name = "tpfix"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Moves, scrolls and clicks for touchpad contacts the firmware wrongly flags as palms (HID confidence=0)"
 license = "MIT"
