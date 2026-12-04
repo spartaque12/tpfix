@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! tpfix: when this touchpad's firmware wrongly flags a moving finger as a palm (HID
-//! confidence=0), Windows stops moving the cursor. tpfix takes over such touches and moves
-//! the cursor itself, using Windows' own measured gain curve. Everything else is left alone.
+//! tpfix: this touchpad's firmware wrongly flags real fingers as palms (HID confidence=0), and
+//! Windows ignores flagged contacts. tpfix watches the raw reports and, only for touches the
+//! firmware flagged, does what Windows would have done: moves the cursor for one-finger slides,
+//! scrolls (with inertia) for two-finger scrolls, and clicks for gentle taps. Everything else is
+//! left to Windows.
 
 mod engine;
 mod scroll;
@@ -19,6 +21,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::Threading::{
@@ -42,9 +45,33 @@ const CLASS: &str = "tpfix_msg";
 const MUTEX: &str = "Local\\tpfix_single_instance";
 const GIDC_REMOVAL: usize = 2;
 const RI_KEY_BREAK: u16 = 1;
-const TIMER_WATCHDOG: usize = 2;
-const TIMER_INERTIA: usize = 3;
-const VK_SHIFT_CTRL_ALT_WIN: [i32; 4] = [0x11, 0x12, 0x5B, 0x5C]; // Ctrl, Alt, LWin, RWin
+const TIMER_RUN_FOR: usize = 1;
+const TIMER_WATCHDOG: usize = 2; // 100 ms while the cursor is clipped
+const TIMER_INERTIA: usize = 3; // 10 ms while coasting (USER timers really tick at ~15.6 ms)
+const WATCHDOG_MS: u32 = 100;
+const INERTIA_TICK_MS: u32 = 10;
+const COAST_CURSOR_SLACK_PX: i32 = 8; // cursor moved further than this during a coast: stop it
+const VK_CTRL_ALT_WIN: [i32; 4] = [0x11, 0x12, 0x5B, 0x5C]; // Ctrl, Alt, LWin, RWin
+
+const USAGE: &str = "usage: tpfix [options]
+  (no options)                 run in the background (single instance, no window)
+  --quit                       stop the running instance (waits up to 3 s)
+  --log FILE [--verbose]       write a per-touch log (per-report with --verbose)
+  --dry-run                    log what it would do without moving, scrolling or clicking
+  --gain F                     cursor speed factor during takeovers (default 1)
+  --px-scale F                 logical->physical px factor of the gain table (default 1.25 = 125%)
+  --typing-ms N                ignore flagged touches this long after a key press (default 400)
+  --any-device                 act on touchpads other than VID 0488 / PID 104B
+  --no-scroll                  disable the two-finger scroll takeover
+  --scroll-gain F              wheel delta per pad unit (default 1; 120 = one notch)
+  --scroll-dir auto|natural|reverse   scroll direction (default auto = Windows setting)
+  --scroll-hold clip|pin|off   how to keep the cursor still during a scroll (default clip)
+  --no-hscroll                 vertical scroll only
+  --no-inertia                 no coast after a taken-over scroll
+  --inertia-ms N               coast time constant (default 300; 0 disables)
+  --no-tap                     don't click for flagged taps
+  --run-for SECONDS            exit after N seconds (testing)
+  --help, --version";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -74,7 +101,21 @@ struct Args {
     tap: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
+enum Cli {
+    Run(Args),
+    Help,
+    Version,
+}
+
+/// Parse a float flag value: finite, and > 0 (`positive`) or >= 0.
+fn num(name: &str, v: String, positive: bool) -> Result<f64, String> {
+    match v.parse::<f64>() {
+        Ok(x) if x.is_finite() && (x > 0.0 || (!positive && x == 0.0)) => Ok(x),
+        _ => Err(format!("{name} needs a {} number, got {v:?}", if positive { "positive" } else { "non-negative" })),
+    }
+}
+
+fn parse_args() -> Result<Cli, String> {
     let mut a = Args {
         log: None,
         verbose: false,
@@ -101,14 +142,14 @@ fn parse_args() -> Result<Args, String> {
             "--log" => a.log = Some(val("--log")?),
             "--verbose" => a.verbose = true,
             "--dry-run" => a.dry_run = true,
-            "--gain" => a.gain = val("--gain")?.parse().map_err(|_| "bad --gain")?,
-            "--px-scale" => a.px_scale = val("--px-scale")?.parse().map_err(|_| "bad --px-scale")?,
-            "--typing-ms" => a.typing_ms = val("--typing-ms")?.parse().map_err(|_| "bad --typing-ms")?,
+            "--gain" => a.gain = num("--gain", val("--gain")?, true)?,
+            "--px-scale" => a.px_scale = num("--px-scale", val("--px-scale")?, true)?,
+            "--typing-ms" => a.typing_ms = num("--typing-ms", val("--typing-ms")?, false)?,
             "--any-device" => a.any_device = true,
             "--quit" => a.quit = true,
             "--run-for" => a.run_for_s = Some(val("--run-for")?.parse().map_err(|_| "bad --run-for")?),
             "--no-scroll" => a.scroll = false,
-            "--scroll-gain" => a.scroll_gain = val("--scroll-gain")?.parse().map_err(|_| "bad --scroll-gain")?,
+            "--scroll-gain" => a.scroll_gain = num("--scroll-gain", val("--scroll-gain")?, true)?,
             "--scroll-dir" => {
                 a.scroll_dir = match val("--scroll-dir")?.as_str() {
                     "auto" => None,
@@ -128,11 +169,13 @@ fn parse_args() -> Result<Args, String> {
             "--no-hscroll" => a.hscroll = false,
             "--no-inertia" => a.inertia = false,
             "--no-tap" => a.tap = false,
-            "--inertia-ms" => a.inertia_ms = val("--inertia-ms")?.parse().map_err(|_| "bad --inertia-ms")?,
+            "--inertia-ms" => a.inertia_ms = num("--inertia-ms", val("--inertia-ms")?, false)?,
+            "--help" | "-h" | "/?" => return Ok(Cli::Help),
+            "--version" | "-V" => return Ok(Cli::Version),
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    Ok(a)
+    Ok(Cli::Run(a))
 }
 
 /// Per-touch bookkeeping that needs Win32 (cursor reads, injection results).
@@ -147,9 +190,9 @@ struct TouchIo {
     shadow_actual: f64,
 }
 
-/// One DWORD from Windows' precision-touchpad settings.
-fn read_ptp_dword(name: &str) -> Option<u32> {
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad");
+/// One DWORD from Windows' precision-touchpad settings (`sub` is "" or "\\Status").
+fn read_ptp_dword(sub: &str, name: &str) -> Option<u32> {
+    let key = wide(&format!(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad{sub}"));
     let name = wide(name);
     let mut v = 0u32;
     let mut size = 4u32;
@@ -159,16 +202,26 @@ fn read_ptp_dword(name: &str) -> Option<u32> {
     (st == 0).then_some(v)
 }
 
-/// Tap-to-click switch in Settings.
-fn taps_enabled() -> bool {
-    read_ptp_dword("TapsEnabled").unwrap_or(1) != 0
+/// The Windows touchpad settings tpfix follows. Re-read at every touch-down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PtpSettings {
+    /// Settings > Touchpad on/off.
+    pad_enabled: bool,
+    taps: bool,
+    pan: bool,
+    /// +1: "down motion scrolls up" (ScrollDirection 0, the default); -1: reversed.
+    scroll_sign: f64,
 }
 
-/// (scroll sign, two-finger pan enabled).
-fn read_ptp() -> (f64, bool) {
-    // ScrollDirection 0 (default) = "down motion scrolls up"; anything else = "down motion scrolls down".
-    let sign = if read_ptp_dword("ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 };
-    (sign, read_ptp_dword("PanEnabled").unwrap_or(1) != 0)
+impl PtpSettings {
+    fn read() -> Self {
+        PtpSettings {
+            pad_enabled: read_ptp_dword(r"\Status", "Enabled").unwrap_or(1) != 0,
+            taps: read_ptp_dword("", "TapsEnabled").unwrap_or(1) != 0,
+            pan: read_ptp_dword("", "PanEnabled").unwrap_or(1) != 0,
+            scroll_sign: if read_ptp_dword("", "ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 },
+        }
+    }
 }
 
 /// Per two-finger-session bookkeeping that needs Win32.
@@ -218,6 +271,7 @@ struct App {
     hwnd: HWND,
     last_report_ms: f64,
     coast_cursor: Option<(i32, i32)>,
+    ptp: PtpSettings,
 }
 
 thread_local! {
@@ -237,11 +291,14 @@ impl App {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        // At least a whole RAWINPUT, so the reference below is valid even for short (keyboard) input.
+        let mut buf = vec![0u64; (size as usize).max(std::mem::size_of::<RAWINPUT>()).div_ceil(8)];
         let got = unsafe { GetRawInputData(hraw, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, hdr) };
         if got == u32::MAX || got < hdr {
             return;
         }
+        // SAFETY: buf is u64-aligned, zero-initialised and at least size_of::<RAWINPUT>() bytes;
+        // only the union member matching header.dwType is read below.
         let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
         let now = self.now();
         let kind = raw.header.dwType;
@@ -289,8 +346,9 @@ impl App {
         }
 
         // RAWHID: dwSizeHid, dwCount, then dwCount reports of dwSizeHid bytes.
+        // SAFETY: `got` bytes were written into buf, which is at least that long.
         let bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size as usize) };
+            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), got as usize) };
         let base = hdr as usize;
         if bytes.len() < base + 8 {
             return;
@@ -298,7 +356,8 @@ impl App {
         let size_hid = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()) as usize;
         let count = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
         let data_start = base + 8;
-        if size_hid == 0 || bytes.len() < data_start + size_hid * count {
+        let Some(total) = size_hid.checked_mul(count) else { return };
+        if size_hid == 0 || bytes.len() < data_start + total {
             return;
         }
 
@@ -321,7 +380,26 @@ impl App {
         }
     }
 
+    /// Follow changes in Settings > Touchpad. Cheap (four registry reads), done at touch-down.
+    fn refresh_settings(&mut self) {
+        let p = PtpSettings::read();
+        if p != self.ptp {
+            self.log.line("SET", format!("{p:?}"));
+        }
+        self.ptp = p;
+        let c = &mut self.engine.scroll.cfg;
+        c.sign = self.args.scroll_dir.unwrap_or(p.scroll_sign);
+        c.enabled = self.args.scroll && p.pan;
+        self.engine.set_tap(self.args.tap && p.taps);
+    }
+
     fn on_frame(&mut self, f: &engine::Frame, now: f64, received: Instant) {
+        if self.engine.phase == Phase::Idle && f.n_tips > 0 {
+            self.refresh_settings();
+        }
+        if !self.ptp.pad_enabled {
+            return; // touchpad switched off in Settings: do nothing at all
+        }
         let cur = inject::cursor();
         let phase_before = self.engine.phase;
         self.last_report_ms = now;
@@ -344,7 +422,7 @@ impl App {
         // Shadow check on confident touches: our predicted px vs what Windows actually did.
         if let (Some(p), Some(c), Some(pc)) = (out.predicted_px, cur, self.prev_cursor) {
             self.io.shadow_pred += p;
-            self.io.shadow_actual += (((c.0 - pc.0).pow(2) + (c.1 - pc.1).pow(2)) as f64).sqrt();
+            self.io.shadow_actual += engine::dist(c, pc);
         }
         self.prev_cursor = cur;
 
@@ -414,13 +492,14 @@ impl App {
     }
 
     fn on_scroll(&mut self, so: &scroll::ScrollOut, cur: Option<(i32, i32)>, received: Instant) {
+        // A report can end one session and start the next: close the old one first, so its
+        // cleanup doesn't wipe the new session's cursor anchor.
+        if let Some(st) = &so.finished {
+            self.release_hold();
+            self.finish_scroll(st);
+        }
         if so.started {
             self.sio = ScrollIo { anchor: cur, ..Default::default() };
-            let (sign, pan) = read_ptp();
-            let c = &mut self.engine.scroll.cfg;
-            c.sign = self.args.scroll_dir.unwrap_or(sign);
-            c.enabled = self.args.scroll && pan;
-            self.engine.set_tap(self.args.tap && taps_enabled());
         }
         if let Some(mid) = so.took_over {
             self.screen = inject::screen();
@@ -430,13 +509,13 @@ impl App {
             );
         }
         if so.released {
-            self.log.line("SCROLL", "released: third finger");
+            self.log.line("SCROLL", "released to Windows");
         }
         // Windows is turning the one confident finger into cursor motion: keep the cursor still.
         if so.hold_cursor {
             if let (Some(a), Some(c)) = (self.sio.anchor, cur) {
                 if a != c {
-                    self.sio.stray_px += ((((a.0 - c.0).pow(2) + (a.1 - c.1).pow(2)) as f64).sqrt()).min(500.0);
+                    self.sio.stray_px += engine::dist(a, c).min(500.0);
                     self.sio.pins += 1;
                 }
                 match self.args.scroll_hold {
@@ -449,7 +528,7 @@ impl App {
                         None => {
                             // Clipping to the anchor also undoes any stray motion before the takeover.
                             self.hold = Some(inject::Hold::new(a, self.args.dry_run));
-                            unsafe { SetTimer(self.hwnd, TIMER_WATCHDOG, 100, None) };
+                            unsafe { SetTimer(self.hwnd, TIMER_WATCHDOG, WATCHDOG_MS, None) };
                         }
                     },
                     "pin" if a != c => {
@@ -470,15 +549,11 @@ impl App {
                 self.log.line("DRY", format!("would wheel v={v} h={h}"));
             }
         }
-        if let Some(st) = &so.finished {
-            self.release_hold();
-            self.finish_scroll(st);
-        }
         if let Some(st) = so.inertia_done.clone() {
             self.end_inertia(st);
         }
         if so.inertia_started.is_some() {
-            let modifier = VK_SHIFT_CTRL_ALT_WIN.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
+            let modifier = VK_CTRL_ALT_WIN.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
             if modifier {
                 let now = self.now();
                 if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::Modifier, now) {
@@ -486,16 +561,20 @@ impl App {
                 }
             } else {
                 self.coast_cursor = cur;
-                unsafe { SetTimer(self.hwnd, TIMER_INERTIA, 10, None) };
+                unsafe { SetTimer(self.hwnd, TIMER_INERTIA, INERTIA_TICK_MS, None) };
             }
         }
     }
 
     fn inertia_tick(&mut self) {
         let now = self.now();
+        if !self.engine.scroll.coasting() {
+            unsafe { KillTimer(self.hwnd, TIMER_INERTIA) };
+            return;
+        }
         // Don't follow an external mouse into another window with our wheel events.
         if let (Some(a), Some(c)) = (self.coast_cursor, inject::cursor()) {
-            if (a.0 - c.0).abs() > 8 || (a.1 - c.1).abs() > 8 {
+            if (a.0 - c.0).abs() > COAST_CURSOR_SLACK_PX || (a.1 - c.1).abs() > COAST_CURSOR_SLACK_PX {
                 if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::CursorMoved, now) {
                     self.end_inertia(st);
                 }
@@ -503,19 +582,13 @@ impl App {
             }
         }
         let r = self.engine.scroll.tick(now);
-        if let Some((v, h)) = r.wheel {
-            if !inject::wheel(v, h, self.args.dry_run) {
-                if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::SendFail, now) {
-                    self.end_inertia(st);
-                }
-                return;
-            }
-        }
+        let sent = r.wheel.is_none_or(|(v, h)| inject::wheel(v, h, self.args.dry_run));
         if let Some(st) = r.done {
-            self.end_inertia(st);
-        }
-        if !self.engine.scroll.coasting() {
-            unsafe { KillTimer(self.hwnd, TIMER_INERTIA) };
+            self.end_inertia(st); // the last tick: done whether or not its event went out
+        } else if !sent {
+            if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::SendFail, now) {
+                self.end_inertia(st);
+            }
         }
     }
 
@@ -749,7 +822,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             return 0;
         }
-        WM_TIMER if wp == 1 => {
+        WM_TIMER if wp == TIMER_RUN_FOR => {
             DestroyWindow(hwnd); // --run-for elapsed
             return 0;
         }
@@ -782,6 +855,29 @@ fn unregister_raw() {
     unsafe { RegisterRawInputDevices(devs.as_ptr(), devs.len() as u32, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
 }
 
+/// Ask the running instance to exit and wait for it (up to 3 s). Exit code 0 if none is left.
+fn quit_running(class: &[u16], verbose: bool) -> i32 {
+    let find = || unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null()) };
+    let h = find();
+    if h.is_null() {
+        if verbose {
+            println!("tpfix is not running");
+        }
+        return 0;
+    }
+    unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if find().is_null() {
+            return 0;
+        }
+    }
+    if verbose {
+        eprintln!("tpfix: the running instance did not exit (is it elevated?)");
+    }
+    1
+}
+
 fn main() {
     log::install_panic_hook();
     // Never leave the cursor clipped, whatever happens.
@@ -790,29 +886,35 @@ fn main() {
         inject::unclip();
         prev_hook(info);
     }));
+    // The release build has no console of its own; borrow the parent's (if started from a
+    // terminal) so --help, --version and argument errors are visible.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
     let args = match parse_args() {
-        Ok(a) => a,
+        Ok(Cli::Run(a)) => a,
+        Ok(Cli::Help) => {
+            println!("tpfix {}: {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_DESCRIPTION"));
+            return;
+        }
+        Ok(Cli::Version) => {
+            println!("tpfix {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         Err(e) => {
-            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--no-inertia] [--inertia-ms N] [--no-tap] [--run-for SECONDS] [--quit]");
+            eprintln!("tpfix: {e}\n\n{USAGE}");
             std::process::exit(2);
         }
     };
     let class = wide(CLASS);
 
     if args.quit {
-        unsafe {
-            let h = FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null());
-            if !h.is_null() {
-                PostMessageW(h, WM_CLOSE, 0, 0);
-            }
-        }
-        return;
+        std::process::exit(quit_running(&class, attached));
     }
 
     let mutex_name = wide(MUTEX);
     let mutex: HANDLE = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return; // already running
+    // NULL means the mutex exists but isn't ours to open (e.g. an elevated instance): also running.
+    if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return;
     }
 
     unsafe {
@@ -820,12 +922,13 @@ fn main() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
+    let ptp = PtpSettings::read();
     let t0 = Instant::now();
     let mut lg = log::Log::new(args.log.as_deref(), args.verbose, t0);
     lg.line(
         "START",
         format!(
-            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} tap={} taps_enabled={} ptp={:?}",
+            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} tap={} settings={:?}",
             env!("CARGO_PKG_VERSION"),
             args.dry_run,
             args.gain,
@@ -840,8 +943,7 @@ fn main() {
             args.inertia,
             args.inertia_ms,
             args.tap,
-            taps_enabled(),
-            read_ptp()
+            ptp
         ),
     );
 
@@ -865,14 +967,13 @@ fn main() {
         std::process::exit(1);
     }
     if let Some(s) = args.run_for_s {
-        unsafe { SetTimer(hwnd, 1, s.saturating_mul(1000), None) };
+        unsafe { SetTimer(hwnd, TIMER_RUN_FOR, s.saturating_mul(1000), None) };
     }
 
-    let (ptp_sign, pan) = read_ptp();
     let scroll_cfg = ScrollConfig {
-        enabled: args.scroll && pan,
+        enabled: args.scroll && ptp.pan,
         gain: args.scroll_gain,
-        sign: args.scroll_dir.unwrap_or(ptp_sign),
+        sign: args.scroll_dir.unwrap_or(ptp.scroll_sign),
         hscroll: args.hscroll,
         typing_ms: args.typing_ms,
         inertia: args.inertia,
@@ -883,13 +984,13 @@ fn main() {
         user_gain: args.gain,
         px_scale: args.px_scale,
         scroll: scroll_cfg,
-        tap: args.tap && taps_enabled(),
+        tap: args.tap && ptp.taps,
     };
     lg.line("START", format!("screen={:?}", inject::screen()));
     lg.flush();
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
-            args: args.clone(),
+            args,
             engine: Engine::new(cfg),
             devices: HashMap::new(),
             last_key_ms: None,
@@ -905,6 +1006,7 @@ fn main() {
             hwnd,
             last_report_ms: 0.0,
             coast_cursor: None,
+            ptp,
         });
     });
 

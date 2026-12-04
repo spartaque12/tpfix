@@ -1,7 +1,8 @@
 # tpfix
 
 A tiny Windows user-mode daemon (Rust, no driver) for a precision touchpad whose firmware wrongly
-flags a moving finger as a palm.
+flags real fingers as palms. It restores cursor movement, two-finger scrolling and tap-to-click
+for exactly the touches the firmware broke, and leaves everything else to Windows.
 
 ## The problem
 
@@ -26,8 +27,8 @@ confident gets flagged, tpfix takes over that touch until lift and moves the cur
 `SendInput` (absolute coordinates over the virtual desktop). It uses a gain curve measured from
 Windows' own behaviour on this machine, so the motion feels the same.
 
-Everything else is left to Windows: confident touches, multi-finger gestures and scrolling, taps
-and clicks.
+Everything the firmware didn't flag stays with Windows: confident touches and scrolls, pinch and
+three-finger gestures, firm taps and physical clicks.
 
 Guards against real palms:
 
@@ -43,17 +44,18 @@ point. With one finger flagged, Windows sees a one-finger slide and moves the cu
 scrolling. With both flagged, it sees nothing.
 
 tpfix watches every two-finger touch. When the touch looks like a scroll (both fingers move the
-same way, about 15 pad units, with stable spacing) and a finger is flagged, tpfix takes over until
-lift:
+same way, about 15 pad units, with stable spacing) and a finger is flagged, tpfix takes over:
 
 - It sends high-resolution `SendInput` wheel events (vertical, or horizontal if the stroke is mostly
   sideways), following Windows' scroll-direction setting.
 - It locks the cursor in place with `ClipCursor` so the remaining confident finger can't move it.
-  The clip is released at lift, after 150 ms with no reports, on exit, and on panic.
+  The clip is released when the stroke ends: at lift, or 120 ms after the first finger lifts if the
+  other stays down (it is a pointing finger again). It is also released when a third finger lands,
+  if reports stop for ~150 ms, on exit, and on panic.
+- If both fingers ever become confident again, it hands the scroll back to Windows.
 
-Clean scrolls, pinch/zoom, three-finger gestures and two-finger taps stay with Windows. Replaying
-the capture, tpfix took over all 99 flagged strokes and left the 22 clean ones alone. Live, it took
-over 109 of 123 strokes.
+Replaying the capture, tpfix took over all 99 flagged strokes and none of the 23 clean ones. Live,
+it took over 109 of 123 strokes.
 
 After a taken-over stroke lifts, tpfix adds inertia, as Windows does for its own touchpad
 scrolls. It keeps scrolling at the release speed and decays it exponentially (time constant 300 ms,
@@ -82,40 +84,60 @@ more than about 1 mm, tpfix sends the left click itself on lift. It never clicks
 Live: tpfix clicked 15 of 15 flagged taps, Windows clicked 6 of 6 confident ones, and there were
 no double clicks. A replay of two slide recordings produced no clicks.
 
-By default tpfix only acts on `VID 0488 / PID 104B`; pass `--any-device` to try it on another pad.
+### Windows settings it follows
+
+Settings > Bluetooth & devices > Touchpad is re-read at every touch-down: the touchpad on/off
+switch (off: tpfix does nothing), tap-to-click, two-finger scrolling and scroll direction.
+
+### Results
 
 Measured with tpfix running: the cursor followed **98%** of flagged moves (from 0%), normal touches
-were unchanged at 91%, and latency from report to `SendInput` stayed under 4 ms. It used about
-1 MB of memory.
+were unchanged at 91%, and latency from report to `SendInput` stayed under 4 ms. Programs with a
+low-level mouse hook (SmoothScroll, for example) make every injected event wait for that hook, which
+can add occasional delays of tens of milliseconds. It uses about 1 MB of private memory.
 
 ## Usage
 
+Run `tpfix.exe` to start it in the background (single instance, no window). From a terminal:
+
 ```
-tpfix.exe                       run (single instance, no window)
-tpfix.exe --quit                stop the running instance
-tpfix.exe --log FILE [--verbose]  per-touch log (and per-report with --verbose)
-tpfix.exe --dry-run --log FILE  log what it would do without moving the cursor
-tpfix.exe --gain 1.1            scale cursor speed during takeovers
-tpfix.exe --px-scale 1.25       logical->physical pixel factor of the gain table (125% scaling)
-tpfix.exe --typing-ms 400       typing guard window
-tpfix.exe --run-for SECONDS     exit after N seconds (for testing)
-tpfix.exe --no-scroll           disable the two-finger scroll takeover
-tpfix.exe --scroll-gain 1.0     wheel delta per pad unit (120 = one notch)
-tpfix.exe --scroll-dir auto     auto (Windows setting) | natural | reverse
-tpfix.exe --scroll-hold clip    clip | pin (move back each report) | off
-tpfix.exe --no-hscroll          vertical scroll only
-tpfix.exe --no-inertia          no coast after a taken-over scroll
-tpfix.exe --inertia-ms 300      coast time constant (longer = floatier)
-tpfix.exe --no-tap              don't click for flagged taps
+tpfix --help                   all options
+tpfix --quit                   stop the running instance (waits up to 3 s; exit code 1 if it didn't stop)
+tpfix --log tp.log [--verbose] write a per-touch log (per-report with --verbose)
+tpfix --dry-run --log tp.log   log what it would do without moving, scrolling or clicking
+tpfix --no-scroll / --no-inertia / --no-tap / --no-hscroll   turn individual features off
+tpfix --inertia-ms 400         longer coast (default 300; 0 disables)
+tpfix --scroll-gain 1.2        faster taken-over scrolls (default 1 wheel unit per pad unit)
+tpfix --gain 1.1               faster taken-over cursor motion (default 1)
 ```
 
-To start it at sign-in, add a value to
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at `tpfix.exe`.
+Every numeric option is checked: out-of-range or non-numeric values are rejected with a message.
+
+To start it at sign-in, add a value to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+pointing at `tpfix.exe`.
 
 The gain table in `src/engine.rs` was measured at the touchpad's default cursor speed and 125%
-display scaling. If the touchpad speed or scaling differs, check the `shadow_ratio` in a `--log`
-run: it compares tpfix's prediction with what Windows actually did on confident touches, and
-should be close to 1.0. Adjust `--gain` until it is.
+display scaling. If the touchpad speed or scaling differs, run with `--log` and look at
+`shadow_ratio` in the `SUMMARY` line: it compares tpfix's prediction with what Windows actually did
+on confident touches and should be close to 1.0. Set `--gain` to the current gain divided by that
+ratio.
+
+## Requirements and limits
+
+- Windows 10 1703 or later, x64. The release exe is statically linked and needs no runtime.
+- By default tpfix only acts on `VID 0488 / PID 104B`. `--any-device` tries another pad, but the
+  thresholds, report interval and gain table are in this pad's units, and it expects all contacts
+  in one report (not "hybrid" one-contact-per-report pads).
+- Like any normal program, it can't move, scroll or click for windows running as administrator,
+  the UAC prompt or the lock screen. Touches there behave as without tpfix.
+- If tpfix is killed while it holds the cursor during a scroll (it never is in normal use), the
+  cursor stays locked to one pixel. Press Ctrl+Alt+Del, then Esc, to release it.
+
+## Privacy
+
+The keyboard is read only to know *when* a key was pressed (for the typing guards). Key codes are
+never stored or logged. Nothing is sent anywhere. With `--log`, the log holds touch statistics and
+pad coordinates only. A crash writes `tpfix-panic.log` next to the exe.
 
 ## Build
 
@@ -129,9 +151,9 @@ one-finger slides, one of two-finger scrolls and one of gentle taps.
 
 ## Layout
 
-- `src/engine.rs`: pure state machine and gain curve (no Win32; unit and replay tests)
-- `src/scroll.rs`: pure two-finger scroll recogniser and wheel synthesis (no Win32; tests)
+- `src/engine.rs`: pure one-finger state machine, gain curve and tap detection (no Win32; tests)
+- `src/scroll.rs`: pure two-finger scroll recogniser, wheel synthesis and inertia (no Win32; tests)
 - `src/hid.rs`: device lookup and HID report parsing
-- `src/inject.rs`: absolute `SendInput` over the virtual desktop, wheel events, cursor clip
-- `src/main.rs`: message-only window, raw input, logging, CLI
+- `src/inject.rs`: `SendInput` cursor moves, wheel events and clicks; cursor clip
+- `src/main.rs`: message-only window, raw input, settings, logging, CLI
 - `src/log.rs`: optional file log and panic hook

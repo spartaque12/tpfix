@@ -33,6 +33,12 @@ const GAIN_TABLE: [(f64, f64); 10] = [
     (4.0, 0.981),
 ];
 
+/// Euclidean distance in f64 (no i32 overflow for large pad ranges).
+pub fn dist(a: (i32, i32), b: (i32, i32)) -> f64 {
+    let (dx, dy) = (f64::from(a.0) - f64::from(b.0), f64::from(a.1) - f64::from(b.1));
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// Piecewise-linear gain, clamped at both ends.
 pub fn gain(speed: f64) -> f64 {
     let (s0, g0) = GAIN_TABLE[0];
@@ -84,7 +90,7 @@ pub struct Frame {
     pub n_tips: u8,
     /// All contacts with tip=1, in link order (first `n_tips` are valid).
     pub tips: [Contact; MAX_CONTACTS],
-    /// The pad's physical button is pressed (digitizer report, button page usage 1).
+    /// The pad's physical button is pressed (any button-page usage in the report).
     pub button: bool,
 }
 
@@ -331,7 +337,7 @@ impl Engine {
         self.stats.max_tips = self.stats.max_tips.max(f.n_tips);
         self.stats.button |= f.button;
         let (sx, sy) = self.stats.start_xy;
-        self.stats.max_disp = self.stats.max_disp.max((((c.x - sx).pow(2) + (c.y - sy).pow(2)) as f64).sqrt());
+        self.stats.max_disp = self.stats.max_disp.max(dist((c.x, c.y), (sx, sy)));
         if self.stats.w.is_none() {
             self.stats.w = c.w;
             self.stats.h = c.h;
@@ -372,7 +378,7 @@ impl Engine {
 
         let (dx, dy) = (c.x - px, c.y - py);
         self.prev = Some((c.x, c.y));
-        let len = ((dx * dx + dy * dy) as f64).sqrt();
+        let len = dist((c.x, c.y), (px, py));
         if len > MAX_STEP {
             self.stats.glitches += 1;
             if self.stats.glitches >= 3 && !matches!(self.phase, Phase::Rejected(_)) {
@@ -416,7 +422,7 @@ impl Engine {
                     return out;
                 }
                 let (ox, oy) = self.arm_origin;
-                let d = (((c.x - ox).pow(2) + (c.y - oy).pow(2)) as f64).sqrt();
+                let d = dist((c.x, c.y), (ox, oy));
                 if d >= ARM_DIST {
                     self.take_over(&mut out);
                 }
@@ -441,7 +447,7 @@ impl Engine {
                 self.rem.0 -= ix as f64;
                 self.rem.1 -= iy as f64;
                 if ix != 0 || iy != 0 {
-                    self.stats.px_injected += ((ix * ix + iy * iy) as f64).sqrt();
+                    self.stats.px_injected += dist((ix, iy), (0, 0));
                     self.stats.inject_count += 1;
                     out.mv = Some((ix, iy));
                 }
@@ -479,7 +485,8 @@ mod tests {
         }
     }
     fn lift() -> Frame {
-        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
+        // Real lift reports keep contact count 1 with no tip.
+        Frame { count: 1, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
     }
 
     #[test]

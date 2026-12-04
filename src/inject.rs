@@ -106,7 +106,7 @@ impl Hold {
     }
 }
 
-/// Emergency release for exit paths that can't reach the Hold (panic hook, shutdown).
+/// Emergency release for the panic hook, which can't reach the Hold.
 pub fn unclip() {
     unsafe { ClipCursor(std::ptr::null()) };
 }

@@ -5,7 +5,7 @@
 //! is recognised as a scroll (both fingers moving the same way, separation stable) and a finger
 //! gets flagged, we emit wheel deltas ourselves and ask the caller to hold the cursor still.
 
-use crate::engine::{Contact, Frame, MAX_STEP, NOMINAL_DT, STALE_MS};
+use crate::engine::{dist, Contact, Frame, MAX_STEP, NOMINAL_DT, STALE_MS};
 
 pub const SCROLL_ARM_DIST: f64 = 15.0; // centroid travel (pad units) before a scroll is recognised
 pub const SCROLL_MIN_FINGER: f64 = 5.0; // each finger must move at least this on the scroll axis
@@ -16,6 +16,8 @@ pub const PINCH_DIST: f64 = 40.0; // separation change that marks a pinch/zoom
 pub const OPPOSE_DIST: f64 = 10.0; // fingers moving opposite ways by this much: not a scroll
 pub const SCROLL_MAX_EVENT: i32 = 480; // clamp one wheel event (4 notches)
 pub const DEFAULT_SCROLL_GAIN: f64 = 1.0; // wheel delta per pad unit
+pub const SCROLL_TAIL_MS: f64 = 120.0; // one finger left after a scroll: real lifts take <= 28 ms
+pub const MOVED_ON_FACTOR: f64 = 4.0; // Watching gives up after this x SCROLL_ARM_DIST without arming
 
 // Inertia after an owned stroke lifts: p(t) = v0 * tau * (1 - e^(-t/tau)).
 pub const DEFAULT_INERTIA_TAU_MS: f64 = 300.0; // coast distance ~ v0 * tau
@@ -107,8 +109,11 @@ pub enum ScrollPhase {
     Multi,
     RejectedTyping,
     RejectedNotVouched,
-    /// Back to fewer than two fingers after a scroll; wait for lift.
+    /// One finger left after a scroll: still ours (hold, coast) for up to `SCROLL_TAIL_MS`.
     Tail,
+    /// The tail ran out with a finger still down: it's a pointing finger again, so the cursor
+    /// logic gets it back. A second finger landing starts a new scroll session.
+    Released,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,13 +171,15 @@ pub struct ScrollStats {
 pub struct ScrollOut {
     /// (vertical, horizontal) wheel deltas, already signed for Windows.
     pub wheel: Option<(i32, i32)>,
-    /// Keep the cursor still: exactly one finger is confident so Windows is moving the cursor.
+    /// Keep the cursor still. Set once exactly one finger is confident (Windows moves the cursor
+    /// with it) and kept until the stroke's tail ends.
     pub hold_cursor: bool,
     /// First report with two fingers down (caller records the cursor anchor).
     pub started: bool,
     /// Some(mid) on the report we take over; mid = flag appeared after the scroll was recognised.
     pub took_over: Option<bool>,
-    /// Released ownership because a third finger arrived.
+    /// Gave ownership back: a third finger arrived, the contacts swapped, or both fingers are
+    /// confident again (Windows scrolls them itself).
     pub released: bool,
     pub finished: Option<ScrollStats>,
     /// Inertia started at this release speed (wheel units/ms); caller starts its timer.
@@ -201,10 +208,7 @@ pub struct ScrollTracker {
     vel_len: usize,
     vel_pos: usize,
     inertia: Option<Inertia>,
-}
-
-fn dist(a: (i32, i32), b: (i32, i32)) -> f64 {
-    (((a.0 - b.0) as f64).powi(2) + ((a.1 - b.1) as f64).powi(2)).sqrt()
+    tail_until: f64,
 }
 
 impl ScrollTracker {
@@ -227,6 +231,7 @@ impl ScrollTracker {
             vel_len: 0,
             vel_pos: 0,
             inertia: None,
+            tail_until: 0.0,
         }
     }
 
@@ -288,7 +293,7 @@ impl ScrollTracker {
         let p = i.v0 * i.tau * (1.0 - (-t / i.tau).exp());
         let raw = (p - i.emitted).trunc();
         let d = raw.clamp(-SCROLL_MAX_EVENT as f64, SCROLL_MAX_EVENT as f64);
-        // A timer stall would otherwise burst: drop the backlog instead.
+        // After a timer stall, emit one capped event and drop the rest of the backlog.
         i.emitted = if d != raw { p.trunc() } else { i.emitted + d };
         if d != 0.0 {
             let d = d as i32;
@@ -392,7 +397,7 @@ impl ScrollTracker {
             self.stats.axis = Some(axis);
             return Some(ScrollPhase::Armed);
         }
-        if travel > 4.0 * SCROLL_ARM_DIST {
+        if travel > MOVED_ON_FACTOR * SCROLL_ARM_DIST {
             return Some(ScrollPhase::NotScroll); // moved a lot without looking like a scroll
         }
         None
@@ -415,7 +420,7 @@ impl ScrollTracker {
     pub fn on_frame(&mut self, f: &Frame, now: f64, last_key: Option<f64>) -> ScrollOut {
         let mut out = ScrollOut::default();
         // Any finger on the pad stops a coast, as with native touchpad inertia.
-        if f.n_tips > 0 || f.count > 0 {
+        if f.n_tips > 0 {
             out.inertia_done = self.cancel_inertia(CancelBy::Touch, now);
         }
         if !self.cfg.enabled {
@@ -472,18 +477,34 @@ impl ScrollTracker {
                 out.released = true;
             }
             if self.had_two || n >= 3 {
+                if !self.had_two {
+                    // Three fingers straight away: open a session so its stats have a start time.
+                    self.stats = ScrollStats { start_ms: now, ..Default::default() };
+                }
                 self.had_two = true;
+                self.holding = false;
                 self.phase = ScrollPhase::Multi;
             }
             return out;
         }
 
         if n == 1 {
-            if matches!(self.phase, ScrollPhase::Armed | ScrollPhase::Owned) {
-                self.phase = ScrollPhase::Tail;
+            match self.phase {
+                ScrollPhase::Armed | ScrollPhase::Owned => {
+                    self.phase = ScrollPhase::Tail;
+                    self.tail_until = now + SCROLL_TAIL_MS;
+                }
+                // Second finger left before a scroll was recognised: start over if it lands again.
+                ScrollPhase::Watching => self.phase = ScrollPhase::OneFinger,
+                _ => {}
             }
             if self.phase == ScrollPhase::Tail {
-                out.hold_cursor = self.holding;
+                if now > self.tail_until {
+                    self.phase = ScrollPhase::Released;
+                    self.holding = false;
+                } else {
+                    out.hold_cursor = self.holding;
+                }
             }
             return out;
         }
@@ -492,6 +513,13 @@ impl ScrollTracker {
         let (a, b) = (&tips[0], &tips[1]);
         match self.phase {
             ScrollPhase::OneFinger => {
+                self.begin_two(a, b, now, &mut out);
+            }
+            ScrollPhase::Tail | ScrollPhase::Released => {
+                // A second finger landed again after a scroll: close that session, start a new one.
+                let vouched = self.vouched;
+                out.finished = self.finish(now);
+                self.vouched = vouched;
                 self.begin_two(a, b, now, &mut out);
             }
             ScrollPhase::Watching | ScrollPhase::Armed | ScrollPhase::Owned => {
@@ -504,7 +532,7 @@ impl ScrollTracker {
                     return out;
                 }
             }
-            _ => return out, // NotScroll, Multi, rejected, Tail: hands off until lift
+            _ => return out, // NotScroll, Multi, rejected: hands off until lift
         }
         self.stats.reports += 1;
         let flagged = !(a.conf && b.conf);
@@ -557,6 +585,13 @@ impl ScrollTracker {
                 if flagged {
                     self.take_over(true, typing, &mut out);
                 }
+            }
+            ScrollPhase::Owned if a.conf && b.conf => {
+                // Never seen on this pad, but if both fingers recover, Windows scrolls them
+                // itself: hand back so we don't scroll twice. A new flag takes over again.
+                self.phase = ScrollPhase::Armed;
+                self.holding = false;
+                out.released = true;
             }
             ScrollPhase::Owned => {
                 // Exactly one confident finger: Windows sees a one-finger slide and moves the cursor.
@@ -617,8 +652,9 @@ mod tests {
         tips[0] = a;
         Frame { count: 1, scan_time: None, lone: Some(a), n_tips: 1, tips, button: false }
     }
+    /// A real lift report: no tip, but the contact count still says 1 (seen in every capture).
     fn lift() -> Frame {
-        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
+        Frame { count: 1, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
     }
 
     /// Vertical two-finger stroke: `n` reports of `step` units; finger b flagged from report `flag_at`.
@@ -763,14 +799,68 @@ mod tests {
     }
 
     #[test]
-    fn tail_blocks_and_holds_until_lift() {
+    fn tail_holds_briefly_then_gives_the_finger_back() {
         let mut s = ScrollTracker::new(ScrollConfig::default());
         let (_, mut t) = stroke(&mut s, 30, 8, 1, 0.0);
         let o = s.on_frame(&one(c(0, 1000, 600, true)), t, None);
         assert!(o.hold_cursor && s.blocks_single());
         t += 7.1;
-        assert!(s.on_frame(&lift(), t, None).finished.is_some());
-        assert!(!s.blocks_single());
+        assert!(s.on_frame(&one(c(0, 1000, 600, true)), t, None).hold_cursor);
+        // Still down after the tail window: it's a pointing finger now.
+        t += SCROLL_TAIL_MS;
+        let o = s.on_frame(&one(c(0, 1000, 600, true)), t, None);
+        assert!(!o.hold_cursor && !s.blocks_single());
+        assert_eq!(s.phase, ScrollPhase::Released);
+        t += 7.1;
+        let o = s.on_frame(&lift(), t, None);
+        assert!(o.finished.is_some() && o.inertia_started.is_none());
+    }
+
+    #[test]
+    fn second_finger_landing_again_starts_a_new_session() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, mut t) = stroke(&mut s, 30, 8, 1, 0.0);
+        s.on_frame(&one(c(0, 1000, 600, true)), t, None);
+        t += 7.1;
+        let o = s.on_frame(&two(c(0, 1000, 600, true), c(1, 1300, 600, false)), t, None);
+        assert!(o.finished.unwrap().ever_owned);
+        assert!(o.started && !o.hold_cursor);
+        assert_eq!(s.phase, ScrollPhase::Watching);
+        // ...and it can take over again.
+        let (outs, _) = stroke(&mut s, 30, 8, 1, t + 7.1);
+        assert!(outs.iter().any(|o| o.took_over.is_some()));
+    }
+
+    #[test]
+    fn hands_back_when_both_fingers_recover() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, mut t) = stroke(&mut s, 30, 8, 1, 0.0);
+        assert_eq!(s.phase, ScrollPhase::Owned);
+        let o = s.on_frame(&two(c(0, 1000, 600, true), c(1, 1300, 600, true)), t, None);
+        assert!(o.released && !o.hold_cursor && o.wheel.is_none());
+        for i in 1..10 {
+            t += 7.1;
+            let o = s.on_frame(&two(c(0, 1000, 600 + i * 8, true), c(1, 1300, 600 + i * 8, true)), t, None);
+            assert!(o.wheel.is_none(), "scrolled while Windows has it");
+        }
+        t += 7.1;
+        let o = s.on_frame(&two(c(0, 1000, 700, true), c(1, 1300, 700, false)), t, None);
+        assert_eq!(o.took_over, Some(true));
+    }
+
+    #[test]
+    fn second_finger_lifting_before_arm_resets_the_origin() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let mut t = 0.0;
+        s.on_frame(&two(c(0, 1000, 300, true), c(1, 1300, 300, true)), t, None);
+        t += 7.1;
+        s.on_frame(&one(c(0, 1000, 300, true)), t, None);
+        assert_eq!(s.phase, ScrollPhase::OneFinger);
+        t += 7.1;
+        // Lands somewhere else: a fresh origin, not a 400-unit jump that reads as "moved on".
+        let o = s.on_frame(&two(c(0, 1000, 300, true), c(2, 1300, 700, true)), t, None);
+        assert!(o.started);
+        assert_eq!(s.phase, ScrollPhase::Watching);
     }
 
     #[test]

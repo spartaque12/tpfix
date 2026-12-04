@@ -2,7 +2,7 @@
 name = "tpfix"
 version = "0.2.0"
 edition = "2021"
-description = "Moves the cursor for touchpad contacts the firmware wrongly flags as palms (HID confidence=0)"
+description = "Moves, scrolls and clicks for touchpad contacts the firmware wrongly flags as palms (HID confidence=0)"
 license = "MIT"
 repository = "https://github.com/spartaque12/tpfix"
 
@@ -12,6 +12,7 @@ features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Threading",
+  "Win32_System_Console",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_Graphics_Gdi",
