@@ -53,7 +53,16 @@ lift:
 
 Clean scrolls, pinch/zoom, three-finger gestures and two-finger taps stay with Windows. Replaying
 the capture, tpfix took over all 99 flagged strokes and left the 22 clean ones alone. Live, it took
-over 109 of 123 strokes. There is no inertia yet.
+over 109 of 123 strokes.
+
+After a taken-over stroke lifts, tpfix adds inertia, as Windows does for its own touchpad
+scrolls. It keeps scrolling at the release speed and decays it exponentially (time constant 300 ms,
+so the coast is about `speed x 300 ms`). The release speed is measured over the last ~40 ms of
+two-finger reports and clamped to the final ~20 ms, so a finger that brakes before lifting doesn't
+fling. Slow or stopped strokes don't coast. A coast stops on any touch on the pad, any key, a
+cursor move of more than 8 px, or after 2 s. Ctrl/Alt/Win held at lift disables it, so Ctrl+scroll
+never turns into a zoom fling. SmoothScroll and similar wheel smoothers ignore injected events, so
+they don't interfere.
 
 By default tpfix only acts on `VID 0488 / PID 104B`; pass `--any-device` to try it on another pad.
 
@@ -77,6 +86,8 @@ tpfix.exe --scroll-gain 1.0     wheel delta per pad unit (120 = one notch)
 tpfix.exe --scroll-dir auto     auto (Windows setting) | natural | reverse
 tpfix.exe --scroll-hold clip    clip | pin (move back each report) | off
 tpfix.exe --no-hscroll          vertical scroll only
+tpfix.exe --no-inertia          no coast after a taken-over scroll
+tpfix.exe --inertia-ms 300      coast time constant (longer = floatier)
 ```
 
 To start it at sign-in, add a value to

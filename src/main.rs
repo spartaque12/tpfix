@@ -11,6 +11,7 @@ mod log;
 
 use engine::{Config, Engine, Phase, TouchStats};
 use scroll::{ScrollConfig, ScrollStats};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
@@ -42,6 +43,8 @@ const MUTEX: &str = "Local\\tpfix_single_instance";
 const GIDC_REMOVAL: usize = 2;
 const RI_KEY_BREAK: u16 = 1;
 const TIMER_WATCHDOG: usize = 2;
+const TIMER_INERTIA: usize = 3;
+const VK_SHIFT_CTRL_ALT_WIN: [i32; 4] = [0x11, 0x12, 0x5B, 0x5C]; // Ctrl, Alt, LWin, RWin
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -65,6 +68,9 @@ struct Args {
     /// "clip" (default), "pin" (move back each report) or "off".
     scroll_hold: &'static str,
     hscroll: bool,
+    inertia: bool,
+    /// Inertia time constant in ms (0 disables).
+    inertia_ms: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -83,6 +89,8 @@ fn parse_args() -> Result<Args, String> {
         scroll_dir: None,
         scroll_hold: "clip",
         hscroll: true,
+        inertia: true,
+        inertia_ms: scroll::DEFAULT_INERTIA_TAU_MS,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -116,6 +124,8 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--no-hscroll" => a.hscroll = false,
+            "--no-inertia" => a.inertia = false,
+            "--inertia-ms" => a.inertia_ms = val("--inertia-ms")?.parse().map_err(|_| "bad --inertia-ms")?,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -167,6 +177,8 @@ struct Totals {
     scroll_owned: u32,
     scroll_mid: u32,
     wheel_total: i64,
+    coasts: u32,
+    coast_wheel: i64,
     touches: u32,
     flagged: u32,
     owned: u32,
@@ -194,6 +206,7 @@ struct App {
     hold: Option<inject::Hold>,
     hwnd: HWND,
     last_report_ms: f64,
+    coast_cursor: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -229,6 +242,12 @@ impl App {
 
         if raw.header.dwType == RIM_TYPEKEYBOARD {
             let k = unsafe { raw.data.keyboard };
+            if k.Flags & RI_KEY_BREAK == 0 {
+                // Any key (modifiers too: Ctrl+wheel zooms) stops a coast.
+                if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::Key, now) {
+                    self.end_inertia(st);
+                }
+            }
             let is_modifier = matches!(k.VKey, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFF);
             if k.Flags & RI_KEY_BREAK == 0 && !is_modifier {
                 self.last_key_ms = Some(now);
@@ -435,6 +454,68 @@ impl App {
             self.release_hold();
             self.finish_scroll(st);
         }
+        if let Some(st) = so.inertia_done.clone() {
+            self.end_inertia(st);
+        }
+        if so.inertia_started.is_some() {
+            let modifier = VK_SHIFT_CTRL_ALT_WIN.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
+            if modifier {
+                let now = self.now();
+                if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::Modifier, now) {
+                    self.end_inertia(st);
+                }
+            } else {
+                self.coast_cursor = cur;
+                unsafe { SetTimer(self.hwnd, TIMER_INERTIA, 10, None) };
+            }
+        }
+    }
+
+    fn inertia_tick(&mut self) {
+        let now = self.now();
+        // Don't follow an external mouse into another window with our wheel events.
+        if let (Some(a), Some(c)) = (self.coast_cursor, inject::cursor()) {
+            if (a.0 - c.0).abs() > 8 || (a.1 - c.1).abs() > 8 {
+                if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::CursorMoved, now) {
+                    self.end_inertia(st);
+                }
+                return;
+            }
+        }
+        let r = self.engine.scroll.tick(now);
+        if let Some((v, h)) = r.wheel {
+            if !inject::wheel(v, h, self.args.dry_run) {
+                if let Some(st) = self.engine.scroll.cancel_inertia(scroll::CancelBy::SendFail, now) {
+                    self.end_inertia(st);
+                }
+                return;
+            }
+        }
+        if let Some(st) = r.done {
+            self.end_inertia(st);
+        }
+        if !self.engine.scroll.coasting() {
+            unsafe { KillTimer(self.hwnd, TIMER_INERTIA) };
+        }
+    }
+
+    fn end_inertia(&mut self, s: scroll::InertiaStats) {
+        unsafe { KillTimer(self.hwnd, TIMER_INERTIA) };
+        self.coast_cursor = None;
+        self.totals.coasts += 1;
+        self.totals.coast_wheel += s.wheel_v.abs() + s.wheel_h.abs();
+        if !self.log.enabled() {
+            return;
+        }
+        let ended = s.ended.map_or("decay".to_string(), |b| format!("{b:?}"));
+        self.log.line(
+            "INERTIA",
+            format!(
+                "v0={:.2} wheel_v={} wheel_h={} expected={:.0} events={} ticks={} max_gap_ms={:.1} dur={:.0}ms ended={ended}",
+                s.v0, s.wheel_v, s.wheel_h, s.expected, s.events, s.ticks, s.max_gap_ms, s.duration_ms
+            ),
+        );
+        self.log.flush();
     }
 
     fn release_hold(&mut self) {
@@ -478,7 +559,7 @@ impl App {
             format!(
                 "dur={:.0}ms reports={} flagged={} both_flagged={} armed={} arm_ms={:.0} axis={:?} handoff={} owned={} \
                  travel_before={:.0} owned_travel={:.0} wheel_v={} wheel_h={} events={} typing_muted={} stray_px={:.0} \
-                 pins={} send_fail={} max_us={} final={:?}",
+                 pins={} send_fail={} max_us={} final={:?} release_v={:.2} coast={}",
                 s.duration_ms,
                 s.reports,
                 s.flagged_reports,
@@ -498,7 +579,13 @@ impl App {
                 io.pins,
                 io.send_fail,
                 io.max_us,
-                s.final_phase
+                s.final_phase,
+                s.release_v,
+                match s.coast {
+                    None if s.release_v != 0.0 => "yes".to_string(),
+                    None => "-".to_string(),
+                    Some(c) => format!("{c:?}"),
+                }
             ),
         );
         self.log.flush();
@@ -570,7 +657,7 @@ impl App {
         let shadow = if t.shadow_actual > 0.0 { t.shadow_pred / t.shadow_actual } else { f64::NAN };
         let msg = format!(
             "touches={} flagged={} owned={} rejected_typing={} rejected_not_vouched={} px_injected={:.0} \
-             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={}",
+             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={}",
             t.touches,
             t.flagged,
             t.owned,
@@ -582,7 +669,9 @@ impl App {
             t.scroll_sessions,
             t.scroll_owned,
             t.scroll_mid,
-            t.wheel_total
+            t.wheel_total,
+            t.coasts,
+            t.coast_wheel
         );
         self.log.line("SUMMARY", msg);
         self.log.flush();
@@ -608,6 +697,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             app.finish_touch(s);
                         }
                         app.release_hold();
+                        if let Some(st) = app.engine.scroll.cancel_inertia(scroll::CancelBy::Device, now) {
+                            app.end_inertia(st);
+                        }
                         if let Some(s) = app.engine.scroll.finish(now) {
                             app.finish_scroll(&s);
                         }
@@ -620,6 +712,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             APP.with(|a| {
                 if let Some(app) = a.borrow_mut().as_mut() {
                     app.watchdog();
+                }
+            });
+            return 0;
+        }
+        WM_TIMER if wp == TIMER_INERTIA => {
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.inertia_tick();
                 }
             });
             return 0;
@@ -668,7 +768,7 @@ fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--run-for SECONDS] [--quit]");
+            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--no-inertia] [--inertia-ms N] [--run-for SECONDS] [--quit]");
             std::process::exit(2);
         }
     };
@@ -700,7 +800,7 @@ fn main() {
     lg.line(
         "START",
         format!(
-            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} ptp={:?}",
+            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} ptp={:?}",
             env!("CARGO_PKG_VERSION"),
             args.dry_run,
             args.gain,
@@ -712,6 +812,8 @@ fn main() {
             args.scroll_dir,
             args.scroll_hold,
             args.hscroll,
+            args.inertia,
+            args.inertia_ms,
             read_ptp()
         ),
     );
@@ -746,6 +848,8 @@ fn main() {
         sign: args.scroll_dir.unwrap_or(ptp_sign),
         hscroll: args.hscroll,
         typing_ms: args.typing_ms,
+        inertia: args.inertia,
+        inertia_tau_ms: args.inertia_ms,
     };
     let cfg = Config { typing_ms: args.typing_ms, user_gain: args.gain, px_scale: args.px_scale, scroll: scroll_cfg };
     lg.line("START", format!("screen={:?}", inject::screen()));
@@ -767,6 +871,7 @@ fn main() {
             hold: None,
             hwnd,
             last_report_ms: 0.0,
+            coast_cursor: None,
         });
     });
 
@@ -785,6 +890,9 @@ fn main() {
                 app.finish_touch(s);
             }
             app.release_hold();
+            if let Some(st) = app.engine.scroll.cancel_inertia(scroll::CancelBy::Quit, now) {
+                app.end_inertia(st);
+            }
             if let Some(s) = app.engine.scroll.finish(now) {
                 app.finish_scroll(&s);
             }

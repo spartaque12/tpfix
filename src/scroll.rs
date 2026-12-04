@@ -5,7 +5,7 @@
 //! is recognised as a scroll (both fingers moving the same way, separation stable) and a finger
 //! gets flagged, we emit wheel deltas ourselves and ask the caller to hold the cursor still.
 
-use crate::engine::{Contact, Frame, MAX_STEP, STALE_MS};
+use crate::engine::{Contact, Frame, MAX_STEP, NOMINAL_DT, STALE_MS};
 
 pub const SCROLL_ARM_DIST: f64 = 15.0; // centroid travel (pad units) before a scroll is recognised
 pub const SCROLL_MIN_FINGER: f64 = 5.0; // each finger must move at least this on the scroll axis
@@ -16,6 +16,73 @@ pub const PINCH_DIST: f64 = 40.0; // separation change that marks a pinch/zoom
 pub const OPPOSE_DIST: f64 = 10.0; // fingers moving opposite ways by this much: not a scroll
 pub const SCROLL_MAX_EVENT: i32 = 480; // clamp one wheel event (4 notches)
 pub const DEFAULT_SCROLL_GAIN: f64 = 1.0; // wheel delta per pad unit
+
+// Inertia after an owned stroke lifts: p(t) = v0 * tau * (1 - e^(-t/tau)).
+pub const DEFAULT_INERTIA_TAU_MS: f64 = 300.0; // coast distance ~ v0 * tau
+pub const INERTIA_MIN_V: f64 = 0.5; // wheel units/ms below which there is no coast
+pub const INERTIA_STOP_V: f64 = 0.05; // coast ends when speed decays to this
+pub const INERTIA_MAX_V: f64 = 5.0; // cap on release speed
+pub const INERTIA_MAX_MS: f64 = 2000.0; // hard duration cap
+pub const INERTIA_MAX_TAIL_MS: f64 = 60.0; // last two-finger sample older than this at lift: no coast
+const VEL_RING: usize = 8;
+const VEL_WIN: usize = 6; // intervals in the release window (~43 ms)
+const VEL_LAST: usize = 3; // intervals in the "final" estimate (~21 ms)
+
+/// Why an owned stroke did not coast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoastNone {
+    NotOwned,
+    Slow,
+    Reversed,
+    Stale,
+    Typing,
+    Off,
+    FewSamples,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelBy {
+    Touch,
+    Key,
+    Modifier,
+    CursorMoved,
+    Device,
+    Quit,
+    SendFail,
+    MaxTime,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InertiaStats {
+    pub v0: f64,
+    pub wheel_v: i64,
+    pub wheel_h: i64,
+    pub events: u32,
+    pub ticks: u32,
+    pub max_gap_ms: f64,
+    pub duration_ms: f64,
+    /// Full natural coast distance, for comparison with what was emitted.
+    pub expected: f64,
+    /// None: decayed naturally.
+    pub ended: Option<CancelBy>,
+}
+
+#[derive(Debug, Default)]
+pub struct InertiaTick {
+    pub wheel: Option<(i32, i32)>,
+    pub done: Option<InertiaStats>,
+}
+
+struct Inertia {
+    t0: f64,
+    /// Signed, wheel units per ms along `axis`.
+    v0: f64,
+    tau: f64,
+    axis: Axis,
+    emitted: f64,
+    last_tick: f64,
+    stats: InertiaStats,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -52,11 +119,21 @@ pub struct ScrollConfig {
     pub sign: f64,
     pub hscroll: bool,
     pub typing_ms: f64,
+    pub inertia: bool,
+    pub inertia_tau_ms: f64,
 }
 
 impl Default for ScrollConfig {
     fn default() -> Self {
-        ScrollConfig { enabled: true, gain: DEFAULT_SCROLL_GAIN, sign: 1.0, hscroll: true, typing_ms: 400.0 }
+        ScrollConfig {
+            enabled: true,
+            gain: DEFAULT_SCROLL_GAIN,
+            sign: 1.0,
+            hscroll: true,
+            typing_ms: 400.0,
+            inertia: true,
+            inertia_tau_ms: DEFAULT_INERTIA_TAU_MS,
+        }
     }
 }
 
@@ -79,6 +156,10 @@ pub struct ScrollStats {
     pub wheel_events: u32,
     pub typing_muted: u32,
     pub final_phase: Option<ScrollPhase>,
+    /// Release speed estimate (wheel units/ms, signed) for owned strokes.
+    pub release_v: f64,
+    /// Why there was no coast (None: inertia started, or stroke not considered).
+    pub coast: Option<CoastNone>,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +175,10 @@ pub struct ScrollOut {
     /// Released ownership because a third finger arrived.
     pub released: bool,
     pub finished: Option<ScrollStats>,
+    /// Inertia started at this release speed (wheel units/ms); caller starts its timer.
+    pub inertia_started: Option<f64>,
+    /// A running coast was cancelled by this report (a new touch).
+    pub inertia_done: Option<InertiaStats>,
 }
 
 pub struct ScrollTracker {
@@ -111,6 +196,11 @@ pub struct ScrollTracker {
     holding: bool,
     last_ms: Option<f64>,
     stats: ScrollStats,
+    /// (time, wheel-space delta along the axis) of recent two-finger reports.
+    vel: [(f64, f64); VEL_RING],
+    vel_len: usize,
+    vel_pos: usize,
+    inertia: Option<Inertia>,
 }
 
 fn dist(a: (i32, i32), b: (i32, i32)) -> f64 {
@@ -133,7 +223,105 @@ impl ScrollTracker {
             holding: false,
             last_ms: None,
             stats: ScrollStats::default(),
+            vel: [(0.0, 0.0); VEL_RING],
+            vel_len: 0,
+            vel_pos: 0,
+            inertia: None,
         }
+    }
+
+    pub fn coasting(&self) -> bool {
+        self.inertia.is_some()
+    }
+
+    fn push_vel(&mut self, t: f64, d: f64) {
+        self.vel[self.vel_pos] = (t, d);
+        self.vel_pos = (self.vel_pos + 1) % VEL_RING;
+        self.vel_len = (self.vel_len + 1).min(VEL_RING);
+    }
+
+    /// Sum of the last `k` samples (newest first).
+    fn vel_sum(&self, k: usize) -> f64 {
+        (0..k).map(|i| self.vel[(self.vel_pos + VEL_RING - 1 - i) % VEL_RING].1).sum()
+    }
+
+    /// Release speed in wheel units/ms. Uses a nominal report interval, never per-sample wall
+    /// time (batched reports share a timestamp), and clamps to the final ~21 ms so a braking
+    /// finger doesn't speed up at lift.
+    fn release_velocity(&self, now: f64, typing: bool) -> Result<f64, CoastNone> {
+        if !self.cfg.inertia || self.cfg.inertia_tau_ms <= 0.0 {
+            return Err(CoastNone::Off);
+        }
+        if !self.stats.ever_owned || !matches!(self.phase, ScrollPhase::Owned | ScrollPhase::Tail) {
+            return Err(CoastNone::NotOwned);
+        }
+        if typing {
+            return Err(CoastNone::Typing);
+        }
+        if self.vel_len == 0 || now - self.vel[(self.vel_pos + VEL_RING - 1) % VEL_RING].0 > INERTIA_MAX_TAIL_MS {
+            return Err(CoastNone::Stale);
+        }
+        if self.vel_len < VEL_LAST + 1 {
+            return Err(CoastNone::FewSamples);
+        }
+        let kw = VEL_WIN.min(self.vel_len);
+        let vw = self.vel_sum(kw) / (kw as f64 * NOMINAL_DT);
+        let v3 = self.vel_sum(VEL_LAST) / (VEL_LAST as f64 * NOMINAL_DT);
+        if vw * v3 <= 0.0 {
+            return Err(CoastNone::Reversed);
+        }
+        let v0 = vw.signum() * vw.abs().min(1.25 * v3.abs()).min(INERTIA_MAX_V);
+        if v0.abs() < INERTIA_MIN_V {
+            return Err(CoastNone::Slow);
+        }
+        Ok(v0)
+    }
+
+    /// Advance a running coast to `now`. Closed-form, so totals don't depend on timer jitter.
+    pub fn tick(&mut self, now: f64) -> InertiaTick {
+        let mut out = InertiaTick::default();
+        let Some(i) = self.inertia.as_mut() else { return out };
+        let t = (now - i.t0).max(0.0);
+        i.stats.ticks += 1;
+        i.stats.max_gap_ms = i.stats.max_gap_ms.max(now - i.last_tick);
+        i.last_tick = now;
+        let p = i.v0 * i.tau * (1.0 - (-t / i.tau).exp());
+        let raw = (p - i.emitted).trunc();
+        let d = raw.clamp(-SCROLL_MAX_EVENT as f64, SCROLL_MAX_EVENT as f64);
+        // A timer stall would otherwise burst: drop the backlog instead.
+        i.emitted = if d != raw { p.trunc() } else { i.emitted + d };
+        if d != 0.0 {
+            let d = d as i32;
+            let w = match i.axis {
+                Axis::Vertical => (d, 0),
+                Axis::Horizontal => (0, d),
+            };
+            i.stats.wheel_v += w.0 as i64;
+            i.stats.wheel_h += w.1 as i64;
+            i.stats.events += 1;
+            out.wheel = Some(w);
+        }
+        let ended = if i.v0.abs() * (-t / i.tau).exp() < INERTIA_STOP_V {
+            Some(None)
+        } else if t > INERTIA_MAX_MS {
+            Some(Some(CancelBy::MaxTime))
+        } else {
+            None
+        };
+        if let Some(by) = ended {
+            let mut i = self.inertia.take().unwrap();
+            i.stats.ended = by;
+            i.stats.duration_ms = t;
+            out.done = Some(i.stats);
+        }
+        out
+    }
+
+    pub fn cancel_inertia(&mut self, by: CancelBy, now: f64) -> Option<InertiaStats> {
+        let mut i = self.inertia.take()?;
+        i.stats.ended = Some(by);
+        i.stats.duration_ms = now - i.t0;
+        Some(i.stats)
     }
 
     /// True while the single-finger cursor logic must stay out (the rest of a touch that was a scroll).
@@ -166,6 +354,7 @@ impl ScrollTracker {
         self.prev = self.origin;
         self.sep0 = dist(self.origin[0], self.origin[1]);
         self.acc = (0.0, 0.0);
+        self.vel_len = 0;
         self.stats = ScrollStats { start_ms: now, ..Default::default() };
         out.started = true;
     }
@@ -225,6 +414,10 @@ impl ScrollTracker {
 
     pub fn on_frame(&mut self, f: &Frame, now: f64, last_key: Option<f64>) -> ScrollOut {
         let mut out = ScrollOut::default();
+        // Any finger on the pad stops a coast, as with native touchpad inertia.
+        if f.n_tips > 0 || f.count > 0 {
+            out.inertia_done = self.cancel_inertia(CancelBy::Touch, now);
+        }
         if !self.cfg.enabled {
             return out;
         }
@@ -238,7 +431,29 @@ impl ScrollTracker {
         let n = f.n_tips as usize;
         if n == 0 {
             if self.phase != ScrollPhase::Idle && out.finished.is_none() {
+                let typing = last_key.is_some_and(|k| now - k < self.cfg.typing_ms);
+                let coast = if self.stats.ever_owned { Some(self.release_velocity(now, typing)) } else { None };
+                let axis = self.axis;
+                let tau = self.cfg.inertia_tau_ms;
                 out.finished = self.finish(now);
+                if let (Some(st), Some(c)) = (out.finished.as_mut(), coast) {
+                    match c {
+                        Ok(v0) => {
+                            st.release_v = v0;
+                            self.inertia = Some(Inertia {
+                                t0: now,
+                                v0,
+                                tau,
+                                axis,
+                                emitted: 0.0,
+                                last_tick: now,
+                                stats: InertiaStats { v0, expected: v0 * tau, ..Default::default() },
+                            });
+                            out.inertia_started = Some(v0);
+                        }
+                        Err(why) => st.coast = Some(why),
+                    }
+                }
             }
             return out;
         }
@@ -311,12 +526,22 @@ impl ScrollTracker {
             Axis::Vertical => dy,
             Axis::Horizontal => dx,
         };
+        // Wheel-space delta for the velocity ring (same mapping as the Owned arm below).
+        let g = self.cfg.gain * self.cfg.sign;
+        let wheel_along = match self.axis {
+            Axis::Vertical => dy * g,
+            Axis::Horizontal => -dx * g,
+        };
+        if matches!(self.phase, ScrollPhase::Armed | ScrollPhase::Owned) && !glitch {
+            self.push_vel(now, wheel_along);
+        }
 
         match self.phase {
             ScrollPhase::Watching => {
                 if let Some(p) = self.gate(a, b) {
                     self.phase = p;
                     if p == ScrollPhase::Armed {
+                        self.vel_len = 0; // the axis is only known from here
                         self.stats.armed = true;
                         self.stats.arm_latency_ms = now - self.stats.start_ms;
                         if flagged {
@@ -346,12 +571,11 @@ impl ScrollTracker {
                     self.stats.typing_muted += 1;
                     return out;
                 }
-                let g = self.cfg.gain * self.cfg.sign;
+                // Pad Y grows downward; positive wheel scrolls the view up (natural default).
+                // Positive HWHEEL scrolls right; natural: finger moving right shows content to the left.
                 match self.axis {
-                    // Pad Y grows downward; positive wheel scrolls the view up (natural default).
-                    Axis::Vertical => self.acc.0 += dy * g,
-                    // Positive HWHEEL scrolls right; natural: finger moving right shows content to the left.
-                    Axis::Horizontal => self.acc.1 -= dx * g,
+                    Axis::Vertical => self.acc.0 += wheel_along,
+                    Axis::Horizontal => self.acc.1 += wheel_along,
                 }
                 let v = (self.acc.0.trunc() as i32).clamp(-SCROLL_MAX_EVENT, SCROLL_MAX_EVENT);
                 let h = (self.acc.1.trunc() as i32).clamp(-SCROLL_MAX_EVENT, SCROLL_MAX_EVENT);
@@ -562,6 +786,168 @@ mod tests {
         assert_eq!(s.phase, ScrollPhase::Owned);
     }
 
+    /// Owned vertical stroke with per-report steps (finger b flagged from the start), then lift.
+    fn owned_steps(s: &mut ScrollTracker, steps: &[i32]) -> (f64, ScrollOut) {
+        let mut t = 0.0;
+        let mut y = 300;
+        s.on_frame(&two(c(0, 1000, y, true), c(1, 1300, y, false)), t, None);
+        for &d in steps {
+            t += 7.1;
+            y += d;
+            s.on_frame(&two(c(0, 1000, y, true), c(1, 1300, y, false)), t, None);
+        }
+        t += 7.1;
+        let o = s.on_frame(&lift(), t, None);
+        (t, o)
+    }
+
+    fn run_coast(s: &mut ScrollTracker, mut t: f64, dt: &[f64]) -> (i64, i64, InertiaStats) {
+        let (mut v, mut h) = (0i64, 0i64);
+        let mut k = 0;
+        loop {
+            t += dt[k % dt.len()];
+            k += 1;
+            let r = s.tick(t);
+            if let Some(w) = r.wheel {
+                v += w.0 as i64;
+                h += w.1 as i64;
+            }
+            if let Some(d) = r.done {
+                return (v, h, d);
+            }
+            assert!(k < 10_000, "coast never ended");
+        }
+    }
+
+    #[test]
+    fn inertia_total_matches_closed_form() {
+        for dt in [&[10.0][..], &[15.6, 15.6, 31.0][..]] {
+            let mut s = ScrollTracker::new(ScrollConfig::default());
+            let (t, o) = owned_steps(&mut s, &[10; 40]);
+            let v0 = o.inertia_started.expect("coast");
+            assert!((v0 - 10.0 / 7.1).abs() < 1e-6, "v0 {v0}");
+            let (v, h, st) = run_coast(&mut s, t, dt);
+            let expect = (v0 - INERTIA_STOP_V) * DEFAULT_INERTIA_TAU_MS;
+            assert!((v as f64 - expect).abs() <= 2.0 + v0 * dt[0], "v {v} expect {expect} dt {dt:?}");
+            assert_eq!(h, 0);
+            assert_eq!(st.ended, None);
+            assert!(!s.coasting());
+        }
+    }
+
+    #[test]
+    fn slow_stroke_does_not_coast() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (t, o) = owned_steps(&mut s, &[3; 60]);
+        assert!(o.inertia_started.is_none());
+        assert_eq!(o.finished.unwrap().coast, Some(CoastNone::Slow));
+        assert!(s.tick(t + 10.0).wheel.is_none());
+    }
+
+    #[test]
+    fn braking_stroke_is_clamped_and_stopped_or_reversed_does_not_coast() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let mut steps = vec![14; 20];
+        steps.extend([12, 10, 8, 6, 4, 2]);
+        let (_, o) = owned_steps(&mut s, &steps);
+        let v0 = o.inertia_started.unwrap();
+        assert!(v0 <= 1.25 * (6.0 + 4.0 + 2.0) / (3.0 * 7.1) + 1e-9, "v0 {v0}");
+
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let mut steps = vec![14; 20];
+        steps.extend([0, 0, 0, 0]);
+        let (_, o) = owned_steps(&mut s, &steps);
+        assert!(o.inertia_started.is_none());
+
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let mut steps = vec![14; 20];
+        steps.extend([-10, -10, -10]);
+        let (_, o) = owned_steps(&mut s, &steps);
+        assert_eq!(o.finished.unwrap().coast, Some(CoastNone::Reversed));
+    }
+
+    #[test]
+    fn clean_scroll_never_coasts() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, t) = stroke(&mut s, 40, 12, i32::MAX, 0.0);
+        let o = s.on_frame(&lift(), t, None);
+        assert!(o.inertia_started.is_none() && !s.coasting());
+    }
+
+    #[test]
+    fn touch_cancels_but_zero_tip_report_does_not() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (mut t, _) = owned_steps(&mut s, &[10; 30]);
+        t += 10.0;
+        assert!(s.tick(t).wheel.is_some());
+        t += 7.0;
+        assert!(s.on_frame(&lift(), t, None).inertia_done.is_none());
+        assert!(s.coasting());
+        t += 7.0;
+        let o = s.on_frame(&one(c(0, 1000, 500, true)), t, None);
+        assert_eq!(o.inertia_done.unwrap().ended, Some(CancelBy::Touch));
+        assert!(s.tick(t + 10.0).wheel.is_none());
+    }
+
+    #[test]
+    fn coast_sign_and_axis_follow_the_stroke() {
+        for (step, sign) in [(10, 1.0), (-10, 1.0), (10, -1.0)] {
+            let mut s = ScrollTracker::new(ScrollConfig { sign, ..Default::default() });
+            let (t, o) = owned_steps(&mut s, &[step; 30]);
+            let wv = o.finished.unwrap().wheel_v;
+            let (v, h, _) = run_coast(&mut s, t, &[10.0]);
+            assert!(v.signum() == wv.signum() && v != 0 && h == 0, "step {step} sign {sign}: v {v} stroke {wv}");
+        }
+        // Horizontal.
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let mut t = 0.0;
+        for i in 0..30 {
+            s.on_frame(&two(c(0, 900 + i * 10, 500, true), c(1, 900 + i * 10, 800, false)), t, None);
+            t += 7.1;
+        }
+        let o = s.on_frame(&lift(), t, None);
+        let wh = o.finished.unwrap().wheel_h;
+        let (v, h, _) = run_coast(&mut s, t, &[10.0]);
+        assert!(v == 0 && h.signum() == wh.signum() && h != 0, "v {v} h {h} stroke {wh}");
+    }
+
+    #[test]
+    fn late_takeover_still_estimates_from_armed_reports() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (outs, t) = stroke(&mut s, 30, 10, 27, 0.0);
+        assert!(outs.iter().any(|o| o.took_over == Some(true)));
+        let o = s.on_frame(&lift(), t, None);
+        assert!((o.inertia_started.unwrap() - 10.0 / 7.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stale_tail_and_multi_do_not_coast() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, mut t) = stroke(&mut s, 30, 10, 1, 0.0);
+        for _ in 0..12 {
+            s.on_frame(&one(c(0, 1000, 600, true)), t, None);
+            t += 7.1;
+        }
+        let o = s.on_frame(&lift(), t, None);
+        assert_eq!(o.finished.unwrap().coast, Some(CoastNone::Stale));
+
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, t) = stroke(&mut s, 30, 10, 1, 0.0);
+        let mut f = two(c(0, 1000, 600, true), c(1, 1300, 600, false));
+        f.tips[2] = c(2, 1500, 600, true);
+        f.n_tips = 3;
+        f.count = 3;
+        s.on_frame(&f, t, None);
+        assert!(s.on_frame(&lift(), t + 7.1, None).inertia_started.is_none());
+    }
+
+    #[test]
+    fn inertia_off_and_typing() {
+        let mut s = ScrollTracker::new(ScrollConfig { inertia: false, ..Default::default() });
+        let (_, o) = owned_steps(&mut s, &[10; 30]);
+        assert_eq!(o.finished.unwrap().coast, Some(CoastNone::Off));
+    }
+
     /// Replay the real two-finger capture: `t_ms,HID,contacts,fingers, L1:id0:t1c1:x/y ...`.
     #[test]
     fn replay_scroll_capture() {
@@ -570,6 +956,9 @@ mod tests {
         let mut s = ScrollTracker::new(ScrollConfig::default());
         let mut sessions = Vec::new();
         let mut t = 0.0;
+        let (mut tick_at, mut coast_sum) = (0.0, 0i64);
+        let mut v0s: Vec<f64> = Vec::new();
+        let mut coast_done: Vec<InertiaStats> = Vec::new();
         for line in text.lines().skip(1) {
             let f: Vec<&str> = line.splitn(5, ',').collect();
             if f.len() < 5 || f[1] != "HID" {
@@ -593,7 +982,29 @@ mod tests {
                 n += 1;
             }
             let frame = Frame { count, scan_time: None, lone: (n > 0).then(|| tips[0]), n_tips: n as u8, tips };
+            // Drive the coast timer across gaps, like main's 10 ms WM_TIMER.
+            while s.coasting() && tick_at + 10.0 < t {
+                tick_at += 10.0;
+                let r = s.tick(tick_at);
+                if let Some(w) = r.wheel {
+                    coast_sum += w.0 as i64;
+                    assert_eq!(w.1, 0, "horizontal coast at {tick_at}");
+                }
+                if let Some(d) = r.done {
+                    coast_done.push(d);
+                }
+            }
             let o = s.on_frame(&frame, t, None);
+            if let Some(v0) = o.inertia_started {
+                tick_at = t;
+                v0s.push(v0.abs());
+                let st = o.finished.as_ref().unwrap();
+                assert!(st.ever_owned, "non-owned stroke coasted at {t}");
+                assert!(v0.signum() == (st.wheel_v.signum() as f64) || st.wheel_v == 0, "coast against stroke at {t}");
+            }
+            if let Some(d) = o.inertia_done {
+                coast_done.push(d);
+            }
             if o.wheel.is_some() {
                 assert_eq!(n, 2, "wheel with {n} fingers at {t}");
                 assert!(!both_conf, "wheel while both fingers confident at {t}");
@@ -612,6 +1023,19 @@ mod tests {
         let mid = strokes.iter().filter(|s| s.handoff_mid).count();
         let clean = strokes.iter().filter(|s| s.armed && !s.ever_owned).count();
         println!("strokes={} armed={armed} owned={owned} mid={mid} clean={clean}", strokes.len());
+        v0s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let by_touch = coast_done.iter().filter(|d| d.ended == Some(CancelBy::Touch)).count();
+        let mut real: Vec<i64> = coast_done.iter().map(|d| d.wheel_v.abs()).collect();
+        real.sort();
+        println!(
+            "coasts={} median_v0={:.2} max_v0={:.2} cancelled_by_touch={by_touch} median_realised={} coast_total={coast_sum}",
+            v0s.len(),
+            v0s.get(v0s.len() / 2).copied().unwrap_or(0.0),
+            v0s.last().copied().unwrap_or(0.0),
+            real.get(real.len() / 2).copied().unwrap_or(0)
+        );
+        assert!((60..=95).contains(&v0s.len()), "coasts {}", v0s.len());
+        assert!(v0s.iter().all(|v| *v <= INERTIA_MAX_V));
         assert!((118..=124).contains(&strokes.len()), "strokes {}", strokes.len());
         assert!(armed >= 118, "armed {armed}");
         assert!(owned >= 96, "owned {owned}");
