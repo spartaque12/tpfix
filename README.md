@@ -64,6 +64,24 @@ cursor move of more than 8 px, or after 2 s. Ctrl/Alt/Win held at lift disables 
 never turns into a zoom fling. SmoothScroll and similar wheel smoothers ignore injected events, so
 they don't interfere.
 
+### Gentle taps
+
+Tap-to-click breaks the same way. A light tap stays on the pad long enough for the firmware to flag
+it 1-8 reports (7-55 ms) after touch-down, and Windows then never clicks. In a capture of gentle
+taps, Windows clicked 13 of 13 taps that stayed confident and 0 of 30 that were flagged mid-tap.
+
+When a one-finger touch starts out confident, gets flagged, and lifts within 180 ms without moving
+more than about 1 mm, tpfix sends the left click itself on lift. It never clicks for:
+
+- touches flagged from their first report (real palms)
+- a second finger at any point (two-finger tap is Windows' right click)
+- a physical press of the clickpad during the touch
+- a tap within 400 ms of typing
+- tap-to-click turned off in Windows settings
+
+Live: tpfix clicked 15 of 15 flagged taps, Windows clicked 6 of 6 confident ones, and there were
+no double clicks. A replay of two slide recordings produced no clicks.
+
 By default tpfix only acts on `VID 0488 / PID 104B`; pass `--any-device` to try it on another pad.
 
 Measured with tpfix running: the cursor followed **98%** of flagged moves (from 0%), normal touches
@@ -88,6 +106,7 @@ tpfix.exe --scroll-hold clip    clip | pin (move back each report) | off
 tpfix.exe --no-hscroll          vertical scroll only
 tpfix.exe --no-inertia          no coast after a taken-over scroll
 tpfix.exe --inertia-ms 300      coast time constant (longer = floatier)
+tpfix.exe --no-tap              don't click for flagged taps
 ```
 
 To start it at sign-in, add a value to
@@ -105,8 +124,8 @@ cargo build --release
 cargo test --release
 ```
 
-The tests replay three real captures (`tests/data/*.csv`) through the state machines: two of
-one-finger slides and one of two-finger scrolls.
+The tests replay four real captures (`tests/data/*.csv`) through the state machines: two of
+one-finger slides, one of two-finger scrolls and one of gentle taps.
 
 ## Layout
 

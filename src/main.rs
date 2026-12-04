@@ -71,6 +71,7 @@ struct Args {
     inertia: bool,
     /// Inertia time constant in ms (0 disables).
     inertia_ms: f64,
+    tap: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -91,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
         hscroll: true,
         inertia: true,
         inertia_ms: scroll::DEFAULT_INERTIA_TAU_MS,
+        tap: true,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -125,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-hscroll" => a.hscroll = false,
             "--no-inertia" => a.inertia = false,
+            "--no-tap" => a.tap = false,
             "--inertia-ms" => a.inertia_ms = val("--inertia-ms")?.parse().map_err(|_| "bad --inertia-ms")?,
             other => return Err(format!("unknown argument {other}")),
         }
@@ -144,21 +147,28 @@ struct TouchIo {
     shadow_actual: f64,
 }
 
-/// Windows' precision-touchpad settings: (scroll sign, two-finger pan enabled).
-fn read_ptp() -> (f64, bool) {
-    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad");
-    let get = |name: &str| -> Option<u32> {
-        let name = wide(name);
-        let mut v = 0u32;
-        let mut size = 4u32;
-        let st = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut size)
-        };
-        (st == 0).then_some(v)
+/// One DWORD from Windows' precision-touchpad settings.
+fn read_ptp_dword(name: &str) -> Option<u32> {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad");
+    let name = wide(name);
+    let mut v = 0u32;
+    let mut size = 4u32;
+    let st = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut size)
     };
+    (st == 0).then_some(v)
+}
+
+/// Tap-to-click switch in Settings.
+fn taps_enabled() -> bool {
+    read_ptp_dword("TapsEnabled").unwrap_or(1) != 0
+}
+
+/// (scroll sign, two-finger pan enabled).
+fn read_ptp() -> (f64, bool) {
     // ScrollDirection 0 (default) = "down motion scrolls up"; anything else = "down motion scrolls down".
-    let sign = if get("ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 };
-    (sign, get("PanEnabled").unwrap_or(1) != 0)
+    let sign = if read_ptp_dword("ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 };
+    (sign, read_ptp_dword("PanEnabled").unwrap_or(1) != 0)
 }
 
 /// Per two-finger-session bookkeeping that needs Win32.
@@ -179,6 +189,7 @@ struct Totals {
     wheel_total: i64,
     coasts: u32,
     coast_wheel: i64,
+    taps: u32,
     touches: u32,
     flagged: u32,
     owned: u32,
@@ -318,6 +329,14 @@ impl App {
         let so = std::mem::take(&mut out.scroll);
         self.on_scroll(&so, cur, received);
 
+        if out.tap {
+            let ok = inject::click(self.args.dry_run);
+            self.totals.taps += 1;
+            if !ok {
+                self.totals.send_fail += 1;
+            }
+            self.log.line("TAP", format!("clicked for a flagged tap{}", if ok { "" } else { " (SendInput failed)" }));
+        }
         if let Some(s) = out.finished {
             self.finish_touch(s);
         }
@@ -401,6 +420,7 @@ impl App {
             let c = &mut self.engine.scroll.cfg;
             c.sign = self.args.scroll_dir.unwrap_or(sign);
             c.enabled = self.args.scroll && pan;
+            self.engine.set_tap(self.args.tap && taps_enabled());
         }
         if let Some(mid) = so.took_over {
             self.screen = inject::screen();
@@ -630,7 +650,7 @@ impl App {
             format!(
                 "dur={:.0}ms reports={} conf1={} flagged={} final={:?} owned={} owned_reports={} \
                  total_travel={:.0} travel={:.0} px={:.0} injects={} typing_muted={} send_fail={} mismatch={} \
-                 external={} max_us={}{tr}{size}{shadow}",
+                 external={} max_us={} max_disp={:.0} tips={} button={} tapped={}{tr}{size}{shadow}",
                 s.duration_ms,
                 s.reports,
                 s.conf1_reports,
@@ -646,7 +666,11 @@ impl App {
                 io.send_fail,
                 io.readback_mismatch,
                 io.external_moves,
-                io.max_inject_us
+                io.max_inject_us,
+                s.max_disp,
+                s.max_tips,
+                s.button,
+                s.tapped
             ),
         );
         self.log.flush();
@@ -657,7 +681,7 @@ impl App {
         let shadow = if t.shadow_actual > 0.0 { t.shadow_pred / t.shadow_actual } else { f64::NAN };
         let msg = format!(
             "touches={} flagged={} owned={} rejected_typing={} rejected_not_vouched={} px_injected={:.0} \
-             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={}",
+             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={} taps={}",
             t.touches,
             t.flagged,
             t.owned,
@@ -671,7 +695,8 @@ impl App {
             t.scroll_mid,
             t.wheel_total,
             t.coasts,
-            t.coast_wheel
+            t.coast_wheel,
+            t.taps
         );
         self.log.line("SUMMARY", msg);
         self.log.flush();
@@ -768,7 +793,7 @@ fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--no-inertia] [--inertia-ms N] [--run-for SECONDS] [--quit]");
+            eprintln!("tpfix: {e}\nusage: tpfix [--log FILE] [--verbose] [--dry-run] [--gain F] [--px-scale F] [--typing-ms N] [--any-device] [--no-scroll] [--scroll-gain F] [--scroll-dir auto|natural|reverse] [--scroll-hold clip|pin|off] [--no-hscroll] [--no-inertia] [--inertia-ms N] [--no-tap] [--run-for SECONDS] [--quit]");
             std::process::exit(2);
         }
     };
@@ -800,7 +825,7 @@ fn main() {
     lg.line(
         "START",
         format!(
-            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} ptp={:?}",
+            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} tap={} taps_enabled={} ptp={:?}",
             env!("CARGO_PKG_VERSION"),
             args.dry_run,
             args.gain,
@@ -814,6 +839,8 @@ fn main() {
             args.hscroll,
             args.inertia,
             args.inertia_ms,
+            args.tap,
+            taps_enabled(),
             read_ptp()
         ),
     );
@@ -851,7 +878,13 @@ fn main() {
         inertia: args.inertia,
         inertia_tau_ms: args.inertia_ms,
     };
-    let cfg = Config { typing_ms: args.typing_ms, user_gain: args.gain, px_scale: args.px_scale, scroll: scroll_cfg };
+    let cfg = Config {
+        typing_ms: args.typing_ms,
+        user_gain: args.gain,
+        px_scale: args.px_scale,
+        scroll: scroll_cfg,
+        tap: args.tap && taps_enabled(),
+    };
     lg.line("START", format!("screen={:?}", inject::screen()));
     lg.flush();
     APP.with(|a| {

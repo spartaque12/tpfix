@@ -11,6 +11,9 @@ pub const MOVING_SPEED: f64 = 0.2; // pad units/ms: at or above this, take over 
 pub const MAX_STEP: f64 = 150.0; // pad units between reports above which a step is a glitch
 pub const NOMINAL_DT: f64 = 7.1; // ms between reports when scan time is unusable
 pub const STALE_MS: f64 = 150.0; // report gap that ends a touch
+// Tap-to-click for taps the firmware flags mid-tap (Windows then never clicks).
+pub const TAP_MAX_MS: f64 = 180.0; // touch-down to lift; gentle taps measured 21-130 ms
+pub const TAP_MAX_MOVE: f64 = 24.0; // pad units (~1 mm); measured taps moved 0
 const RING: usize = 8;
 pub const MAX_CONTACTS: usize = 5;
 
@@ -45,6 +48,22 @@ pub fn gain(speed: f64) -> f64 {
     GAIN_TABLE[GAIN_TABLE.len() - 1].1
 }
 
+/// A one-finger tap that Windows will not click because the firmware flagged it mid-tap:
+/// vouched (confident at first), flagged before lift, short, still, never moved the cursor,
+/// no second finger, no physical press, not while typing.
+pub fn is_flagged_tap(s: &TouchStats, typing: bool) -> bool {
+    s.flagged
+        && s.conf1_reports >= MIN_CONF1
+        && !matches!(s.final_phase, Some(Phase::Rejected(_)))
+        && !s.ever_owned
+        && !s.continued
+        && !s.button
+        && s.max_tips <= 1
+        && s.duration_ms <= TAP_MAX_MS
+        && s.max_disp <= TAP_MAX_MOVE
+        && !typing
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Contact {
     pub id: Option<u32>,
@@ -65,6 +84,8 @@ pub struct Frame {
     pub n_tips: u8,
     /// All contacts with tip=1, in link order (first `n_tips` are valid).
     pub tips: [Contact; MAX_CONTACTS],
+    /// The pad's physical button is pressed (digitizer report, button page usage 1).
+    pub button: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,11 +112,13 @@ pub struct Config {
     /// Converts the table's logical px to the pixels we inject in (physical, 1.25 at 125%).
     pub px_scale: f64,
     pub scroll: ScrollConfig,
+    /// Synthesize the click for flagged taps (follows Windows' tap-to-click setting).
+    pub tap: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.25, scroll: ScrollConfig::default() }
+        Config { typing_ms: 400.0, user_gain: 1.0, px_scale: 1.25, scroll: ScrollConfig::default(), tap: true }
     }
 }
 
@@ -118,6 +141,15 @@ pub struct TouchStats {
     pub w: Option<u32>,
     pub h: Option<u32>,
     pub duration_ms: f64,
+    pub start_xy: (i32, i32),
+    /// Largest distance from the touch-down point.
+    pub max_disp: f64,
+    pub max_tips: u8,
+    pub button: bool,
+    /// Started as the remaining finger of a multi-finger touch (contact id switch).
+    pub continued: bool,
+    /// tpfix sent a click for this touch.
+    pub tapped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +164,8 @@ pub struct Output {
     pub took_over: bool,
     /// Two-finger scroll takeover output.
     pub scroll: ScrollOut,
+    /// Send a left click now: a quick, still, vouched tap that the firmware flagged.
+    pub tap: bool,
 }
 
 pub struct Engine {
@@ -210,7 +244,7 @@ impl Engine {
         Some(s)
     }
 
-    fn start(&mut self, c: &Contact, f: &Frame, now: f64) {
+    fn start(&mut self, c: &Contact, f: &Frame, now: f64, continued: bool) {
         self.phase = Phase::Tracking;
         self.contact_id = c.id;
         self.conf1_reports = 0;
@@ -219,7 +253,17 @@ impl Engine {
         self.ring_pos = 0;
         self.rem = (0.0, 0.0);
         self.prev_scan = f.scan_time;
-        self.stats = TouchStats { start_ms: now, reports: 1, w: c.w, h: c.h, ..Default::default() };
+        self.stats = TouchStats {
+            start_ms: now,
+            reports: 1,
+            w: c.w,
+            h: c.h,
+            start_xy: (c.x, c.y),
+            max_tips: f.n_tips,
+            button: f.button,
+            continued,
+            ..Default::default()
+        };
         if c.conf {
             self.conf1_reports = 1;
         } else {
@@ -258,23 +302,36 @@ impl Engine {
             _ => {
                 if out.finished.is_none() {
                     out.finished = self.finish(now);
+                    if let Some(s) = out.finished.as_mut() {
+                        let typing = self.typing(now, last_key);
+                        if self.cfg.tap && is_flagged_tap(s, typing) {
+                            s.tapped = true;
+                            out.tap = true;
+                        }
+                    }
                 }
                 return out;
             }
         };
 
         // A different contact id means a new touch.
+        let mut continued = false;
         if self.phase != Phase::Idle && c.id.is_some() && self.contact_id.is_some() && c.id != self.contact_id {
+            continued = true;
             if out.finished.is_none() {
                 out.finished = self.finish(now);
             }
         }
 
         if self.phase == Phase::Idle {
-            self.start(&c, f, now);
+            self.start(&c, f, now, continued);
             return out;
         }
         self.stats.reports += 1;
+        self.stats.max_tips = self.stats.max_tips.max(f.n_tips);
+        self.stats.button |= f.button;
+        let (sx, sy) = self.stats.start_xy;
+        self.stats.max_disp = self.stats.max_disp.max((((c.x - sx).pow(2) + (c.y - sy).pow(2)) as f64).sqrt());
         if self.stats.w.is_none() {
             self.stats.w = c.w;
             self.stats.h = c.h;
@@ -394,6 +451,10 @@ impl Engine {
         }
     }
 
+    pub fn set_tap(&mut self, on: bool) {
+        self.cfg.tap = on;
+    }
+
     fn take_over(&mut self, out: &mut Output) {
         // Only deltas after this report are injected: no catch-up jump.
         self.phase = Phase::Owned;
@@ -414,10 +475,11 @@ mod tests {
             lone: Some(Contact { id: Some(0), tip: true, conf, x, y, w: None, h: None }),
             n_tips: 1,
             tips: [Contact { id: Some(0), tip: true, conf, x, y, w: None, h: None }; MAX_CONTACTS],
+            button: false,
         }
     }
     fn lift() -> Frame {
-        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS] }
+        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
     }
 
     #[test]
@@ -499,6 +561,7 @@ mod tests {
         let (mut flagged, mut owned, mut vouched_flagged) = (0, 0, 0);
         let (mut px, mut travel) = (0.0, 0.0);
         let mut seen_conf0_in_touch = false;
+        let mut taps = 0;
         let mut tally = |s: TouchStats| {
             if s.flagged {
                 flagged += 1;
@@ -522,12 +585,15 @@ mod tests {
             let frame = if f[2] == "1" {
                 let conf = f[3] == "1";
                 let c = Contact { id: None, tip: true, conf, x: f[4].parse().unwrap(), y: f[5].parse().unwrap(), w: None, h: None };
-                Frame { count: contacts, scan_time: None, lone: Some(c), n_tips: contacts.max(1) as u8, tips: [c; MAX_CONTACTS] }
+                Frame { count: contacts, scan_time: None, lone: Some(c), n_tips: contacts.max(1) as u8, tips: [c; MAX_CONTACTS], button: false }
             } else {
-                Frame { count: contacts, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS] }
+                Frame { count: contacts, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
             };
             let conf = frame.lone.map(|c| c.conf);
             let o = e.on_frame(&frame, t, None);
+            if o.tap {
+                taps += 1;
+            }
             if let Some(s) = o.finished {
                 tally(s);
                 seen_conf0_in_touch = false;
@@ -546,6 +612,7 @@ mod tests {
         if let Some(s) = e.finish(f64::MAX) {
             tally(s);
         }
+        println!("{name}: synthesized taps={taps}");
         (flagged, vouched_flagged, owned, px, travel)
     }
 
@@ -561,6 +628,115 @@ mod tests {
             assert!(owned * 10 >= vouched * 8, "{name}: only {owned} of {vouched} vouched flagged touches were taken over");
             assert!(ratio >= lo * 0.98 && ratio <= hi * 1.02, "{name}: px/unit {ratio} outside gain table");
         }
+    }
+
+    /// A one-finger touch at a fixed point: `conf` gives the confidence of each report.
+    fn touch(e: &mut Engine, t0: f64, conf: &[bool], moved: i32, key: Option<f64>) -> (Output, f64) {
+        let mut t = t0;
+        for (i, &c) in conf.iter().enumerate() {
+            e.on_frame(&frame(500 + if i + 1 == conf.len() { moved } else { 0 }, 400, c), t, key);
+            t += 7.1;
+        }
+        (e.on_frame(&lift(), t, key), t)
+    }
+
+    #[test]
+    fn flagged_tap_clicks() {
+        let mut e = Engine::new(Config::default());
+        let (o, _) = touch(&mut e, 0.0, &[true, true, false, false, false, false, false, false], 0, None);
+        assert!(o.tap, "flagged gentle tap should click");
+        assert!(o.finished.unwrap().tapped);
+    }
+
+    #[test]
+    fn taps_that_must_not_click() {
+        // Confident the whole time: Windows clicks itself.
+        let mut e = Engine::new(Config::default());
+        assert!(!touch(&mut e, 0.0, &[true; 8], 0, None).0.tap);
+        // Born flagged: palm.
+        let mut e = Engine::new(Config::default());
+        assert!(!touch(&mut e, 0.0, &[false; 8], 0, None).0.tap);
+        // Held too long.
+        let mut e = Engine::new(Config::default());
+        let mut c = vec![true, true];
+        c.extend([false; 40]);
+        assert!(!touch(&mut e, 0.0, &c, 0, None).0.tap);
+        // Moved.
+        let mut e = Engine::new(Config::default());
+        assert!(!touch(&mut e, 0.0, &[true, true, false, false, false, false], 60, None).0.tap);
+        // Typing.
+        let mut e = Engine::new(Config::default());
+        assert!(!touch(&mut e, 1000.0, &[true, true, false, false, false, false], 0, Some(900.0)).0.tap);
+        // Tap clicking disabled.
+        let mut e = Engine::new(Config { tap: false, ..Default::default() });
+        assert!(!touch(&mut e, 0.0, &[true, true, false, false, false, false], 0, None).0.tap);
+        // Physical press during the touch.
+        let mut e = Engine::new(Config::default());
+        let mut t = 0.0;
+        for i in 0..6 {
+            let mut f = frame(500, 400, i < 2);
+            f.button = i == 3;
+            e.on_frame(&f, t, None);
+            t += 7.1;
+        }
+        assert!(!e.on_frame(&lift(), t, None).tap);
+        // Second finger during the touch (two-finger tap is a right click, not ours).
+        let mut e = Engine::new(Config::default());
+        let mut t = 0.0;
+        for i in 0..6 {
+            let mut f = frame(500, 400, i < 2);
+            if i == 3 {
+                f.count = 2;
+                f.n_tips = 2;
+            }
+            e.on_frame(&f, t, None);
+            t += 7.1;
+        }
+        assert!(!e.on_frame(&lift(), t, None).tap);
+    }
+
+    /// Replays the gentle-tap capture (`t_ms,HID,contacts,fingers, L1:id0:t1c1:x/y:w0h0 ...`).
+    #[test]
+    fn replay_taps_capture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/taps.csv");
+        let text = std::fs::read_to_string(path).expect("taps csv");
+        let mut e = Engine::new(Config::default());
+        let (mut taps, mut touches, mut confident_taps_clicked) = (0, 0, 0);
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.splitn(5, ',').collect();
+            if f.len() < 5 || f[1] != "HID" {
+                continue;
+            }
+            let t: f64 = f[0].parse().unwrap();
+            let count: u32 = f[2].parse().unwrap_or(0);
+            let mut tips = [Contact::default(); MAX_CONTACTS];
+            let mut n = 0;
+            for tok in f[4].split_whitespace() {
+                let p: Vec<&str> = tok.split(':').collect();
+                if p.len() < 4 || &p[2][..2] != "t1" {
+                    continue;
+                }
+                let (x, y) = p[3].split_once('/').unwrap();
+                tips[n] = Contact { id: p[1][2..].parse().ok(), tip: true, conf: &p[2][3..4] == "1", x: x.parse().unwrap(), y: y.parse().unwrap(), w: None, h: None };
+                n += 1;
+            }
+            let frame = Frame { count, scan_time: None, lone: (n > 0).then(|| tips[0]), n_tips: n as u8, tips, button: false };
+            let o = e.on_frame(&frame, t, None);
+            if let Some(s) = &o.finished {
+                touches += 1;
+                if o.tap {
+                    taps += 1;
+                    assert!(s.flagged && s.duration_ms <= TAP_MAX_MS && s.max_disp <= TAP_MAX_MOVE);
+                }
+                if !s.flagged && o.tap {
+                    confident_taps_clicked += 1;
+                }
+            }
+        }
+        println!("taps capture: touches={touches} synthesized clicks={taps}");
+        assert_eq!(confident_taps_clicked, 0);
+        // 30 flagged taps in the capture; 2 were physical presses held ~200-250 ms, 1 more held 228 ms.
+        assert!((24..=28).contains(&taps), "taps {taps}");
     }
 
     #[test]

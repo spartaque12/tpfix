@@ -610,15 +610,15 @@ mod tests {
         let mut tips = [Contact::default(); MAX_CONTACTS];
         tips[0] = a;
         tips[1] = b;
-        Frame { count: 2, scan_time: None, lone: Some(a), n_tips: 2, tips }
+        Frame { count: 2, scan_time: None, lone: Some(a), n_tips: 2, tips, button: false }
     }
     fn one(a: Contact) -> Frame {
         let mut tips = [Contact::default(); MAX_CONTACTS];
         tips[0] = a;
-        Frame { count: 1, scan_time: None, lone: Some(a), n_tips: 1, tips }
+        Frame { count: 1, scan_time: None, lone: Some(a), n_tips: 1, tips, button: false }
     }
     fn lift() -> Frame {
-        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS] }
+        Frame { count: 0, scan_time: None, lone: None, n_tips: 0, tips: [Contact::default(); MAX_CONTACTS], button: false }
     }
 
     /// Vertical two-finger stroke: `n` reports of `step` units; finger b flagged from report `flag_at`.
@@ -981,7 +981,7 @@ mod tests {
                 both_conf &= conf;
                 n += 1;
             }
-            let frame = Frame { count, scan_time: None, lone: (n > 0).then(|| tips[0]), n_tips: n as u8, tips };
+            let frame = Frame { count, scan_time: None, lone: (n > 0).then(|| tips[0]), n_tips: n as u8, tips, button: false };
             // Drive the coast timer across gaps, like main's 10 ms WM_TIMER.
             while s.coasting() && tick_at + 10.0 < t {
                 tick_at += 10.0;

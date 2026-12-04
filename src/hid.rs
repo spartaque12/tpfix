@@ -21,6 +21,7 @@ const U_HEIGHT: u16 = 0x49;
 const U_CONTACT_ID: u16 = 0x51;
 const U_CONTACT_COUNT: u16 = 0x54;
 const U_SCAN_TIME: u16 = 0x56;
+const PAGE_BUTTON: u16 = 0x09;
 
 pub const CIRQUE_VID: u32 = 0x0488;
 pub const CIRQUE_PID: u32 = 0x104B;
@@ -109,6 +110,25 @@ impl Device {
         (used.contains(&U_TIP), used.contains(&U_CONF))
     }
 
+    /// Physical clickpad button (button page, top-level collection).
+    fn button(&self, rep: &mut [u8]) -> bool {
+        let mut list = [0u16; 8];
+        let mut len = list.len() as u32;
+        let st = unsafe {
+            HidP_GetUsages(
+                HidP_Input,
+                PAGE_BUTTON,
+                0,
+                list.as_mut_ptr(),
+                &mut len,
+                self.pp(),
+                rep.as_mut_ptr(),
+                rep.len() as u32,
+            )
+        };
+        st == HIDP_STATUS_SUCCESS && len > 0
+    }
+
     /// One-time discovery of the report layout, from the first report.
     pub fn probe(&mut self, rep: &[u8]) {
         self.probed = true;
@@ -151,6 +171,7 @@ impl Device {
             n_tips = n_tips.saturating_add(1);
         }
         let lone = (n_tips > 0).then(|| tips[0]);
-        Frame { count, scan_time, lone, n_tips, tips }
+        let button = self.button(rep);
+        Frame { count, scan_time, lone, n_tips, tips, button }
     }
 }
