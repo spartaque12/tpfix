@@ -20,7 +20,10 @@ pub const SCROLL_TAIL_MS: f64 = 120.0; // one finger left after a scroll: real l
 // Horizontal swipe over a browser: Back/Forward once the taken-over part of the swipe has
 // travelled this far (pad units, ~8 mm). Measured flagged swipes: 250-1160 units.
 pub const NAV_SWIPE_DIST: f64 = 200.0;
-pub const MOVED_ON_FACTOR: f64 = 4.0; // Watching gives up after this x SCROLL_ARM_DIST without arming
+pub const MOVED_ON_FACTOR: f64 = 4.0;
+// Two-finger tap (right click) that the firmware flagged: Windows then never right-clicks.
+pub const TAP2_MAX_MS: f64 = 180.0; // touch-down to lift; measured 49-86 ms
+pub const TAP2_MAX_MOVE: f64 = 24.0; // per finger, pad units (~1 mm); measured 0-1 // Watching gives up after this x SCROLL_ARM_DIST without arming
 
 // Inertia after an owned stroke lifts: p(t) = v0 * tau * (1 - e^(-t/tau)).
 pub const DEFAULT_INERTIA_TAU_MS: f64 = 300.0; // coast distance ~ v0 * tau
@@ -143,6 +146,8 @@ pub struct ScrollConfig {
     /// Turn flagged horizontal swipes into Back/Forward instead of horizontal scrolling (the
     /// caller sets this per session, when the window under the cursor is a browser).
     pub nav_swipe: bool,
+    /// Right-click for flagged two-finger taps (follows Windows' two-finger-tap setting).
+    pub tap2: bool,
 }
 
 impl Default for ScrollConfig {
@@ -156,6 +161,7 @@ impl Default for ScrollConfig {
             inertia: true,
             inertia_tau_ms: DEFAULT_INERTIA_TAU_MS,
             nav_swipe: false,
+            tap2: true,
         }
     }
 }
@@ -184,6 +190,8 @@ pub struct ScrollStats {
     /// Why there was no coast (None: inertia started, or stroke not considered).
     pub coast: Option<CoastNone>,
     pub nav: Option<Nav>,
+    /// tpfix sent a right click for this touch (a flagged two-finger tap).
+    pub right_clicked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +215,8 @@ pub struct ScrollOut {
     pub inertia_done: Option<InertiaStats>,
     /// Send browser Back/Forward now (once per swipe).
     pub nav: Option<Nav>,
+    /// Send a right click now: a quick, still two-finger tap that the firmware flagged.
+    pub right_click: bool,
 }
 
 pub struct ScrollTracker {
@@ -232,6 +242,12 @@ pub struct ScrollTracker {
     tail_until: f64,
     /// Signed horizontal centroid travel since the takeover (nav swipes).
     nav_x: f64,
+    // Per touch (finger down to all lifted), for two-finger tap detection.
+    touch_start: f64,
+    touch_flagged: bool,
+    touch_button: bool,
+    /// Largest distance either finger moved from where the two-finger session began.
+    max_disp2: f64,
 }
 
 impl ScrollTracker {
@@ -256,6 +272,10 @@ impl ScrollTracker {
             inertia: None,
             tail_until: 0.0,
             nav_x: 0.0,
+            touch_start: 0.0,
+            touch_flagged: false,
+            touch_button: false,
+            max_disp2: 0.0,
         }
     }
 
@@ -354,6 +374,22 @@ impl ScrollTracker {
         i.stats.ended = Some(by);
         i.stats.duration_ms = now - i.t0;
         Some(i.stats)
+    }
+
+    /// A two-finger tap Windows won't right-click because a finger was flagged: exactly two
+    /// fingers (never three), never recognised as a scroll, quick, still, vouched for, no
+    /// physical press, not while typing. Checked at lift, before `finish`.
+    fn is_flagged_two_finger_tap(&self, now: f64, typing: bool) -> bool {
+        self.cfg.tap2
+            && self.had_two
+            && matches!(self.phase, ScrollPhase::Watching | ScrollPhase::OneFinger)
+            && !self.stats.armed
+            && self.touch_flagged
+            && self.vouched
+            && !self.touch_button
+            && !typing
+            && now - self.touch_start <= TAP2_MAX_MS
+            && self.max_disp2 <= TAP2_MAX_MOVE
     }
 
     /// Horizontal stroke with browser navigation turned on for this session.
@@ -471,9 +507,16 @@ impl ScrollTracker {
             if self.phase != ScrollPhase::Idle && out.finished.is_none() {
                 let typing = last_key.is_some_and(|k| now - k < self.cfg.typing_ms);
                 let coast = if self.stats.ever_owned { Some(self.release_velocity(now, typing)) } else { None };
+                let right_click = self.is_flagged_two_finger_tap(now, typing);
                 let axis = self.axis;
                 let tau = self.cfg.inertia_tau_ms;
                 out.finished = self.finish(now);
+                if right_click {
+                    out.right_click = true;
+                    if let Some(st) = out.finished.as_mut() {
+                        st.right_clicked = true;
+                    }
+                }
                 if let (Some(st), Some(c)) = (out.finished.as_mut(), coast) {
                     match c {
                         Ok(v0) => {
@@ -501,7 +544,13 @@ impl ScrollTracker {
         }
         if self.phase == ScrollPhase::Idle {
             self.phase = ScrollPhase::OneFinger;
+            self.touch_start = now;
+            self.touch_flagged = false;
+            self.touch_button = false;
+            self.max_disp2 = 0.0;
         }
+        self.touch_flagged |= tips.iter().any(|c| !c.conf);
+        self.touch_button |= f.button;
         let typing = last_key.is_some_and(|k| now - k < self.cfg.typing_ms);
 
         // Three or more fingers: gestures are Windows' business.
@@ -568,6 +617,7 @@ impl ScrollTracker {
             _ => return out, // NotScroll, Multi, rejected: hands off until lift
         }
         self.stats.reports += 1;
+        self.max_disp2 = self.max_disp2.max(dist((a.x, a.y), self.origin[0])).max(dist((b.x, b.y), self.origin[1]));
         let flagged = !(a.conf && b.conf);
         if flagged {
             self.stats.flagged_reports += 1;
@@ -1125,6 +1175,96 @@ mod tests {
         assert!(outs.iter().filter_map(|o| o.wheel).any(|w| w.1 != 0));
     }
 
+    /// A still two-finger tap: `ca`/`cb` give each finger's confidence per report.
+    fn tap2(s: &mut ScrollTracker, t0: f64, ca: &[bool], cb: &[bool], key: Option<f64>) -> ScrollOut {
+        let mut t = t0;
+        s.on_frame(&one(c(0, 1000, 500, ca[0])), t, key);
+        for i in 0..ca.len() {
+            t += 7.1;
+            s.on_frame(&two(c(0, 1000, 500, ca[i]), c(1, 1300, 500, cb[i])), t, key);
+        }
+        t += 7.1;
+        s.on_frame(&lift(), t, key)
+    }
+
+    #[test]
+    fn flagged_two_finger_tap_right_clicks() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let o = tap2(&mut s, 0.0, &[true; 7], &[true, true, true, false, false, false, false], None);
+        assert!(o.right_click);
+        assert!(o.finished.unwrap().right_clicked);
+    }
+
+    #[test]
+    fn two_finger_taps_that_must_not_right_click() {
+        let all = [true; 7];
+        let flag = [true, true, false, false, false, false, false];
+        // Both confident: Windows right-clicks itself.
+        assert!(!tap2(&mut ScrollTracker::new(ScrollConfig::default()), 0.0, &all, &all, None).right_click);
+        // Setting off.
+        let mut s = ScrollTracker::new(ScrollConfig { tap2: false, ..Default::default() });
+        assert!(!tap2(&mut s, 0.0, &all, &flag, None).right_click);
+        // Typing.
+        assert!(!tap2(&mut ScrollTracker::new(ScrollConfig::default()), 1000.0, &all, &flag, Some(950.0)).right_click);
+        // Never vouched (both fingers flagged throughout).
+        let none = [false; 7];
+        assert!(!tap2(&mut ScrollTracker::new(ScrollConfig::default()), 0.0, &none, &none, None).right_click);
+        // Held too long.
+        let mut long_a = vec![true; 40];
+        let mut long_b = vec![true, true];
+        long_b.extend([false; 38]);
+        long_a.truncate(40);
+        assert!(!tap2(&mut ScrollTracker::new(ScrollConfig::default()), 0.0, &long_a, &long_b, None).right_click);
+        // A scroll, not a tap.
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (_, t) = stroke(&mut s, 12, 8, 1, 0.0);
+        assert!(!s.on_frame(&lift(), t, None).right_click);
+    }
+
+    #[test]
+    fn replay_two_finger_taps_capture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/taps2f.csv");
+        let text = std::fs::read_to_string(path).expect("taps2f csv");
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (mut rights, mut confident_two_finger_clicked) = (0, 0);
+        let mut both_conf_all_along = true;
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.splitn(5, ',').collect();
+            if f.len() < 5 || f[1] != "HID" {
+                continue;
+            }
+            let t: f64 = f[0].parse().unwrap();
+            let count: u32 = f[2].parse().unwrap_or(0);
+            let mut tips = [Contact::default(); MAX_CONTACTS];
+            let mut n = 0;
+            for tok in f[4].split_whitespace() {
+                let p: Vec<&str> = tok.split(':').collect();
+                if p.len() < 4 || &p[2][..2] != "t1" {
+                    continue;
+                }
+                let (x, y) = p[3].split_once('/').unwrap();
+                tips[n] = Contact { id: p[1][2..].parse().ok(), tip: true, conf: &p[2][3..4] == "1", x: x.parse().unwrap(), y: y.parse().unwrap(), w: None, h: None };
+                both_conf_all_along &= tips[n].conf;
+                n += 1;
+            }
+            let frame = Frame { count, scan_time: None, lone: (n > 0).then(|| tips[0]), n_tips: n as u8, tips, button: false };
+            let o = s.on_frame(&frame, t, None);
+            if o.right_click {
+                rights += 1;
+                if both_conf_all_along {
+                    confident_two_finger_clicked += 1;
+                }
+            }
+            if n == 0 {
+                both_conf_all_along = true;
+            }
+        }
+        println!("two-finger taps capture: synthesized right clicks={rights}");
+        assert_eq!(confident_two_finger_clicked, 0);
+        // 14 flagged two-finger taps in the capture (Windows right-clicked none of them).
+        assert_eq!(rights, 14);
+    }
+
     /// Replay the real two-finger capture: `t_ms,HID,contacts,fingers, L1:id0:t1c1:x/y ...`.
     #[test]
     fn replay_scroll_capture() {
@@ -1172,6 +1312,7 @@ mod tests {
                 }
             }
             let o = s.on_frame(&frame, t, None);
+            assert!(!o.right_click, "right click during the scroll capture at {t}");
             if let Some(v0) = o.inertia_started {
                 tick_at = t;
                 v0s.push(v0.abs());

@@ -71,7 +71,7 @@ const USAGE: &str = "usage: tpfix [options]
   --no-hscroll                 vertical scroll only
   --no-inertia                 no coast after a taken-over scroll
   --inertia-ms N               coast time constant (default 300; 0 disables)
-  --no-tap                     don't click for flagged taps
+  --no-tap                     don't click (or right-click) for flagged taps
   --swipe-nav browsers|always|off   flagged horizontal 2-finger swipes send Back/Forward
                                over browsers (default), everywhere, or never (scroll instead)
   --run-for SECONDS            exit after N seconds (testing)
@@ -260,6 +260,8 @@ struct PtpSettings {
     /// Settings > Touchpad on/off.
     pad_enabled: bool,
     taps: bool,
+    /// "Tap with two fingers to right-click".
+    two_finger_taps: bool,
     pan: bool,
     /// +1: "down motion scrolls up" (ScrollDirection 0, the default); -1: reversed.
     scroll_sign: f64,
@@ -270,6 +272,7 @@ impl PtpSettings {
         PtpSettings {
             pad_enabled: read_ptp_dword(r"\Status", "Enabled").unwrap_or(1) != 0,
             taps: read_ptp_dword("", "TapsEnabled").unwrap_or(1) != 0,
+            two_finger_taps: read_ptp_dword("", "TwoFingerTapEnabled").unwrap_or(1) != 0,
             pan: read_ptp_dword("", "PanEnabled").unwrap_or(1) != 0,
             scroll_sign: if read_ptp_dword("", "ScrollDirection").unwrap_or(0) == 0 { 1.0 } else { -1.0 },
         }
@@ -295,6 +298,7 @@ struct Totals {
     coasts: u32,
     coast_wheel: i64,
     taps: u32,
+    right_taps: u32,
     navs: u32,
     touches: u32,
     flagged: u32,
@@ -443,6 +447,7 @@ impl App {
         let c = &mut self.engine.scroll.cfg;
         c.sign = self.args.scroll_dir.unwrap_or(p.scroll_sign);
         c.enabled = self.args.scroll && p.pan;
+        c.tap2 = self.args.tap && p.taps && p.two_finger_taps;
         self.engine.set_tap(self.args.tap && p.taps);
     }
 
@@ -461,7 +466,7 @@ impl App {
         self.on_scroll(&so, cur, received);
 
         if out.tap {
-            let ok = inject::click(self.args.dry_run);
+            let ok = inject::click(false, self.args.dry_run);
             self.totals.taps += 1;
             if !ok {
                 self.totals.send_fail += 1;
@@ -559,6 +564,14 @@ impl App {
                 SwipeNav::Browsers => cur.and_then(exe_at).is_some_and(|e| BROWSERS.contains(&e.as_str())),
             };
             self.engine.scroll.cfg.nav_swipe = nav;
+        }
+        if so.right_click {
+            let ok = inject::click(true, self.args.dry_run);
+            self.totals.right_taps += 1;
+            if !ok {
+                self.totals.send_fail += 1;
+            }
+            self.log.line("TAP2", format!("right-clicked for a flagged two-finger tap{}", if ok { "" } else { " (SendInput failed)" }));
         }
         if let Some(nav) = so.nav {
             let ok = inject::xbutton(nav == scroll::Nav::Back, self.args.dry_run);
@@ -822,7 +835,7 @@ impl App {
         let shadow = if t.shadow_actual > 0.0 { t.shadow_pred / t.shadow_actual } else { f64::NAN };
         let msg = format!(
             "touches={} flagged={} owned={} rejected_typing={} rejected_not_vouched={} px_injected={:.0} \
-             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={} taps={} navs={}",
+             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={} taps={} right_taps={} navs={}",
             t.touches,
             t.flagged,
             t.owned,
@@ -838,6 +851,7 @@ impl App {
             t.coasts,
             t.coast_wheel,
             t.taps,
+            t.right_taps,
             t.navs
         );
         self.log.line("SUMMARY", msg);
@@ -1049,6 +1063,7 @@ fn main() {
         inertia: args.inertia,
         inertia_tau_ms: args.inertia_ms,
         nav_swipe: false, // decided per session from the window under the cursor
+        tap2: args.tap && ptp.taps && ptp.two_finger_taps,
     };
     let cfg = Config {
         typing_ms: args.typing_ms,

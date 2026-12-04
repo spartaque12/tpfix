@@ -99,10 +99,23 @@ more than about 1 mm, tpfix sends the left click itself on lift. It never clicks
 Live: tpfix clicked 15 of 15 flagged taps, Windows clicked 6 of 6 confident ones, and there were
 no double clicks. A replay of two slide recordings produced no clicks.
 
+### Two-finger taps (right click)
+
+Two-finger tap-to-right-click breaks the same way. In a capture, Windows right-clicked 10 of 10
+two-finger taps that stayed confident and 0 of 14 where a finger was flagged.
+
+When a two-finger touch stays still (each finger within ~1 mm), lifts within 180 ms, never gets a
+third finger or turns into a scroll, and had a finger flagged, tpfix sends the right click itself
+on lift. Same guards as single taps: no physical press, no typing within 400 ms, and Windows'
+"tap with two fingers to right-click" setting must be on. Replaying the capture gives exactly the
+14 missing right clicks, and none during 122 scroll strokes. In a short live test, every flagged two-finger tap
+right-clicked once, and there were no double right clicks.
+
 ### Windows settings it follows
 
 Settings > Bluetooth & devices > Touchpad is re-read at every touch-down: the touchpad on/off
-switch (off: tpfix does nothing), tap-to-click, two-finger scrolling and scroll direction.
+switch (off: tpfix does nothing), tap-to-click, two-finger tap to right-click, two-finger
+scrolling and scroll direction.
 
 ### Results
 
@@ -162,8 +175,8 @@ cargo build --release
 cargo test --release
 ```
 
-The tests replay four real captures (`tests/data/*.csv`) through the state machines: two of
-one-finger slides, one of two-finger scrolls and one of gentle taps.
+The tests replay five real captures (`tests/data/*.csv`) through the state machines: two of
+one-finger slides, one of two-finger scrolls, one of gentle taps and one of two-finger taps.
 
 ## Layout
 
