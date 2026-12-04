@@ -17,6 +17,9 @@ pub const OPPOSE_DIST: f64 = 10.0; // fingers moving opposite ways by this much:
 pub const SCROLL_MAX_EVENT: i32 = 480; // clamp one wheel event (4 notches)
 pub const DEFAULT_SCROLL_GAIN: f64 = 1.0; // wheel delta per pad unit
 pub const SCROLL_TAIL_MS: f64 = 120.0; // one finger left after a scroll: real lifts take <= 28 ms
+// Horizontal swipe over a browser: Back/Forward once the taken-over part of the swipe has
+// travelled this far (pad units, ~8 mm). Measured flagged swipes: 250-1160 units.
+pub const NAV_SWIPE_DIST: f64 = 200.0;
 pub const MOVED_ON_FACTOR: f64 = 4.0; // Watching gives up after this x SCROLL_ARM_DIST without arming
 
 // Inertia after an owned stroke lifts: p(t) = v0 * tau * (1 - e^(-t/tau)).
@@ -40,6 +43,17 @@ pub enum CoastNone {
     Typing,
     Off,
     FewSamples,
+    /// The stroke was a Back/Forward swipe, not a scroll.
+    NavSwipe,
+}
+
+/// Browser history navigation from a horizontal two-finger swipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    /// Fingers moved right.
+    Back,
+    /// Fingers moved left.
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +140,9 @@ pub struct ScrollConfig {
     pub typing_ms: f64,
     pub inertia: bool,
     pub inertia_tau_ms: f64,
+    /// Turn flagged horizontal swipes into Back/Forward instead of horizontal scrolling (the
+    /// caller sets this per session, when the window under the cursor is a browser).
+    pub nav_swipe: bool,
 }
 
 impl Default for ScrollConfig {
@@ -138,6 +155,7 @@ impl Default for ScrollConfig {
             typing_ms: 400.0,
             inertia: true,
             inertia_tau_ms: DEFAULT_INERTIA_TAU_MS,
+            nav_swipe: false,
         }
     }
 }
@@ -165,6 +183,7 @@ pub struct ScrollStats {
     pub release_v: f64,
     /// Why there was no coast (None: inertia started, or stroke not considered).
     pub coast: Option<CoastNone>,
+    pub nav: Option<Nav>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +205,8 @@ pub struct ScrollOut {
     pub inertia_started: Option<f64>,
     /// A running coast was cancelled by this report (a new touch).
     pub inertia_done: Option<InertiaStats>,
+    /// Send browser Back/Forward now (once per swipe).
+    pub nav: Option<Nav>,
 }
 
 pub struct ScrollTracker {
@@ -209,6 +230,8 @@ pub struct ScrollTracker {
     vel_pos: usize,
     inertia: Option<Inertia>,
     tail_until: f64,
+    /// Signed horizontal centroid travel since the takeover (nav swipes).
+    nav_x: f64,
 }
 
 impl ScrollTracker {
@@ -232,6 +255,7 @@ impl ScrollTracker {
             vel_pos: 0,
             inertia: None,
             tail_until: 0.0,
+            nav_x: 0.0,
         }
     }
 
@@ -256,6 +280,9 @@ impl ScrollTracker {
     fn release_velocity(&self, now: f64, typing: bool) -> Result<f64, CoastNone> {
         if !self.cfg.inertia || self.cfg.inertia_tau_ms <= 0.0 {
             return Err(CoastNone::Off);
+        }
+        if self.nav_mode() {
+            return Err(CoastNone::NavSwipe);
         }
         if !self.stats.ever_owned || !matches!(self.phase, ScrollPhase::Owned | ScrollPhase::Tail) {
             return Err(CoastNone::NotOwned);
@@ -327,6 +354,11 @@ impl ScrollTracker {
         i.stats.ended = Some(by);
         i.stats.duration_ms = now - i.t0;
         Some(i.stats)
+    }
+
+    /// Horizontal stroke with browser navigation turned on for this session.
+    fn nav_mode(&self) -> bool {
+        self.cfg.nav_swipe && self.axis == Axis::Horizontal
     }
 
     /// True while the single-finger cursor logic must stay out (the rest of a touch that was a scroll).
@@ -413,6 +445,7 @@ impl ScrollTracker {
             self.acc = (0.0, 0.0);
             self.stats.ever_owned = true;
             self.stats.handoff_mid = mid;
+            self.nav_x = 0.0;
             out.took_over = Some(mid);
         }
     }
@@ -604,6 +637,16 @@ impl ScrollTracker {
                 self.stats.owned_travel += along.abs();
                 if typing {
                     self.stats.typing_muted += 1;
+                    return out;
+                }
+                if self.nav_mode() {
+                    // A browser swipe: no wheel, one Back/Forward when it has gone far enough.
+                    self.nav_x += dx;
+                    if self.stats.nav.is_none() && self.nav_x.abs() >= NAV_SWIPE_DIST {
+                        let nav = if self.nav_x > 0.0 { Nav::Back } else { Nav::Forward };
+                        self.stats.nav = Some(nav);
+                        out.nav = Some(nav);
+                    }
                     return out;
                 }
                 // Pad Y grows downward; positive wheel scrolls the view up (natural default).
@@ -1036,6 +1079,50 @@ mod tests {
         let mut s = ScrollTracker::new(ScrollConfig { inertia: false, ..Default::default() });
         let (_, o) = owned_steps(&mut s, &[10; 30]);
         assert_eq!(o.finished.unwrap().coast, Some(CoastNone::Off));
+    }
+
+    /// Horizontal stroke, finger b flagged from the start; `step` units per report along x.
+    fn hstroke(s: &mut ScrollTracker, n: i32, step: i32) -> (Vec<ScrollOut>, f64) {
+        let mut outs = Vec::new();
+        let mut t = 0.0;
+        for i in 0..n {
+            let x = 900 + i * step;
+            outs.push(s.on_frame(&two(c(0, x, 500, true), c(1, x, 800, false)), t, None));
+            t += 7.1;
+        }
+        (outs, t)
+    }
+
+    #[test]
+    fn browser_swipe_sends_one_nav_and_no_wheel() {
+        for (step, want) in [(15, Nav::Back), (-15, Nav::Forward)] {
+            let mut s = ScrollTracker::new(ScrollConfig { nav_swipe: true, ..Default::default() });
+            let (outs, t) = hstroke(&mut s, 60, step);
+            let navs: Vec<Nav> = outs.iter().filter_map(|o| o.nav).collect();
+            assert_eq!(navs, vec![want], "step {step}");
+            assert!(outs.iter().all(|o| o.wheel.is_none()));
+            let o = s.on_frame(&lift(), t, None);
+            assert!(o.inertia_started.is_none());
+            assert_eq!(o.finished.unwrap().coast, Some(CoastNone::NavSwipe));
+        }
+    }
+
+    #[test]
+    fn short_browser_swipe_does_nothing_and_vertical_still_scrolls() {
+        let mut s = ScrollTracker::new(ScrollConfig { nav_swipe: true, ..Default::default() });
+        let (outs, _) = hstroke(&mut s, 12, 10); // ~110 units after takeover
+        assert!(outs.iter().all(|o| o.nav.is_none() && o.wheel.is_none()));
+        let mut s = ScrollTracker::new(ScrollConfig { nav_swipe: true, ..Default::default() });
+        let (outs, _) = stroke(&mut s, 40, 8, 1, 0.0);
+        assert!(outs.iter().any(|o| o.wheel.is_some()) && outs.iter().all(|o| o.nav.is_none()));
+    }
+
+    #[test]
+    fn without_nav_swipe_horizontal_scrolls() {
+        let mut s = ScrollTracker::new(ScrollConfig::default());
+        let (outs, _) = hstroke(&mut s, 60, 15);
+        assert!(outs.iter().all(|o| o.nav.is_none()));
+        assert!(outs.iter().filter_map(|o| o.wheel).any(|w| w.1 != 0));
     }
 
     /// Replay the real two-finger capture: `t_ms,HID,contacts,fingers, L1:id0:t1c1:x/y ...`.

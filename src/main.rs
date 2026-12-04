@@ -19,13 +19,14 @@ use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    CreateMutexW, GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -36,7 +37,8 @@ use windows_sys::Win32::UI::Input::{
     RIM_TYPEKEYBOARD,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetAncestor,
+    GetMessageW, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, HWND_MESSAGE, MSG, WM_CLOSE,
     WM_DESTROY, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_TIMER, WNDCLASSW,
 };
@@ -70,6 +72,8 @@ const USAGE: &str = "usage: tpfix [options]
   --no-inertia                 no coast after a taken-over scroll
   --inertia-ms N               coast time constant (default 300; 0 disables)
   --no-tap                     don't click for flagged taps
+  --swipe-nav browsers|always|off   flagged horizontal 2-finger swipes send Back/Forward
+                               over browsers (default), everywhere, or never (scroll instead)
   --run-for SECONDS            exit after N seconds (testing)
   --help, --version";
 
@@ -99,6 +103,45 @@ struct Args {
     /// Inertia time constant in ms (0 disables).
     inertia_ms: f64,
     tap: bool,
+    swipe_nav: SwipeNav,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeNav {
+    /// Flagged horizontal swipes over a browser send Back/Forward (default).
+    Browsers,
+    /// Everywhere (Explorer and other apps that understand the mouse Back/Forward buttons).
+    Always,
+    /// Always horizontal scrolling.
+    Off,
+}
+
+/// Executables whose two-finger horizontal swipe means history Back/Forward.
+const BROWSERS: &[&str] = &[
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+    "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "thorium.exe", "browser.exe",
+];
+
+/// File name (lower case) of the process that owns the top-level window under `pt`.
+fn exe_at(pt: (i32, i32)) -> Option<String> {
+    unsafe {
+        let w = WindowFromPoint(POINT { x: pt.0, y: pt.1 });
+        if w.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetAncestor(w, GA_ROOT), &mut pid);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        ok.then(|| path.rsplit('\\').next().unwrap_or("").to_lowercase())
+    }
 }
 
 enum Cli {
@@ -134,6 +177,7 @@ fn parse_args() -> Result<Cli, String> {
         inertia: true,
         inertia_ms: scroll::DEFAULT_INERTIA_TAU_MS,
         tap: true,
+        swipe_nav: SwipeNav::Browsers,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -169,6 +213,14 @@ fn parse_args() -> Result<Cli, String> {
             "--no-hscroll" => a.hscroll = false,
             "--no-inertia" => a.inertia = false,
             "--no-tap" => a.tap = false,
+            "--swipe-nav" => {
+                a.swipe_nav = match val("--swipe-nav")?.as_str() {
+                    "browsers" => SwipeNav::Browsers,
+                    "always" => SwipeNav::Always,
+                    "off" => SwipeNav::Off,
+                    _ => return Err("--swipe-nav must be browsers, always or off".into()),
+                }
+            }
             "--inertia-ms" => a.inertia_ms = num("--inertia-ms", val("--inertia-ms")?, false)?,
             "--help" | "-h" | "/?" => return Ok(Cli::Help),
             "--version" | "-V" => return Ok(Cli::Version),
@@ -243,6 +295,7 @@ struct Totals {
     coasts: u32,
     coast_wheel: i64,
     taps: u32,
+    navs: u32,
     touches: u32,
     flagged: u32,
     owned: u32,
@@ -500,6 +553,20 @@ impl App {
         }
         if so.started {
             self.sio = ScrollIo { anchor: cur, ..Default::default() };
+            let nav = match self.args.swipe_nav {
+                SwipeNav::Always => true,
+                SwipeNav::Off => false,
+                SwipeNav::Browsers => cur.and_then(exe_at).is_some_and(|e| BROWSERS.contains(&e.as_str())),
+            };
+            self.engine.scroll.cfg.nav_swipe = nav;
+        }
+        if let Some(nav) = so.nav {
+            let ok = inject::xbutton(nav == scroll::Nav::Back, self.args.dry_run);
+            self.totals.navs += 1;
+            if !ok {
+                self.totals.send_fail += 1;
+            }
+            self.log.line("NAV", format!("{nav:?}{}", if ok { "" } else { " (SendInput failed)" }));
         }
         if let Some(mid) = so.took_over {
             self.screen = inject::screen();
@@ -652,7 +719,7 @@ impl App {
             format!(
                 "dur={:.0}ms reports={} flagged={} both_flagged={} armed={} arm_ms={:.0} axis={:?} handoff={} owned={} \
                  travel_before={:.0} owned_travel={:.0} wheel_v={} wheel_h={} events={} typing_muted={} stray_px={:.0} \
-                 pins={} send_fail={} max_us={} final={:?} release_v={:.2} coast={}",
+                 pins={} send_fail={} max_us={} final={:?} release_v={:.2} coast={} nav={:?}",
                 s.duration_ms,
                 s.reports,
                 s.flagged_reports,
@@ -678,7 +745,8 @@ impl App {
                     None if s.release_v != 0.0 => "yes".to_string(),
                     None => "-".to_string(),
                     Some(c) => format!("{c:?}"),
-                }
+                },
+                s.nav
             ),
         );
         self.log.flush();
@@ -754,7 +822,7 @@ impl App {
         let shadow = if t.shadow_actual > 0.0 { t.shadow_pred / t.shadow_actual } else { f64::NAN };
         let msg = format!(
             "touches={} flagged={} owned={} rejected_typing={} rejected_not_vouched={} px_injected={:.0} \
-             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={} taps={}",
+             send_fail={} shadow_ratio={:.3} scroll_sessions={} scroll_owned={} scroll_mid={} wheel_total={} coasts={} coast_wheel={} taps={} navs={}",
             t.touches,
             t.flagged,
             t.owned,
@@ -769,7 +837,8 @@ impl App {
             t.wheel_total,
             t.coasts,
             t.coast_wheel,
-            t.taps
+            t.taps,
+            t.navs
         );
         self.log.line("SUMMARY", msg);
         self.log.flush();
@@ -928,7 +997,7 @@ fn main() {
     lg.line(
         "START",
         format!(
-            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} tap={} settings={:?}",
+            "tpfix {} dry_run={} gain={} px_scale={} typing_ms={} any_device={} scroll={} scroll_gain={} scroll_dir={:?} scroll_hold={} hscroll={} inertia={} inertia_ms={} tap={} swipe_nav={:?} settings={:?}",
             env!("CARGO_PKG_VERSION"),
             args.dry_run,
             args.gain,
@@ -943,6 +1012,7 @@ fn main() {
             args.inertia,
             args.inertia_ms,
             args.tap,
+            args.swipe_nav,
             ptp
         ),
     );
@@ -978,6 +1048,7 @@ fn main() {
         typing_ms: args.typing_ms,
         inertia: args.inertia,
         inertia_tau_ms: args.inertia_ms,
+        nav_swipe: false, // decided per session from the window under the cursor
     };
     let cfg = Config {
         typing_ms: args.typing_ms,

@@ -66,6 +66,21 @@ cursor move of more than 8 px, or after 2 s. Ctrl/Alt/Win held at lift disables 
 never turns into a zoom fling. SmoothScroll and similar wheel smoothers ignore injected events, so
 they don't interfere.
 
+### Back/Forward swipes in browsers
+
+A two-finger horizontal swipe is Back/Forward in browsers only while it arrives as a native
+touchpad gesture. In a capture of ~22 swipes in Chromium, the firmware flagged ~20 of them, so
+Windows never delivered the gesture and the swipe did nothing.
+
+When a flagged horizontal swipe is taken over and the window under the cursor belongs to a known
+browser (Chrome, Edge, Firefox, Brave, Opera, Vivaldi and other Chromium/Firefox builds), tpfix
+sends a mouse Back (fingers moving right) or Forward (left) button press once the taken-over part
+of the swipe has travelled ~8 mm, instead of horizontal scroll events. One press per swipe, no
+coast. Elsewhere, flagged horizontal swipes still scroll sideways. `--swipe-nav always` uses the
+Back/Forward buttons in every app (Explorer understands them too); `--swipe-nav off` always scrolls.
+
+Live: 33 of 33 flagged swipes over a browser navigated (17 Back, 16 Forward).
+
 ### Gentle taps
 
 Tap-to-click breaks the same way. A light tap stays on the pad long enough for the firmware to flag
@@ -109,6 +124,7 @@ tpfix --no-scroll / --no-inertia / --no-tap / --no-hscroll   turn individual fea
 tpfix --inertia-ms 400         longer coast (default 300; 0 disables)
 tpfix --scroll-gain 1.2        faster taken-over scrolls (default 1 wheel unit per pad unit)
 tpfix --gain 1.1               faster taken-over cursor motion (default 1)
+tpfix --swipe-nav always        Back/Forward swipes in every app, not only browsers
 ```
 
 Every numeric option is checked: out-of-range or non-numeric values are rejected with a message.
